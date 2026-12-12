@@ -286,6 +286,13 @@ function installTauriMock(data) {
         diagnostics: data.worktreeDiagnostics,
       };
     },
+    tool_inventory: ({ groups }) => Object.fromEntries(groups.map(group => [group,
+      group === 'apple' ? [{
+        id: 'build', label: 'Xcode · Studio', bytes: 3 * 1024 ** 3,
+        path: data.home + '/Library/Developer/Xcode/DerivedData/Studio/Build',
+        note: 'Close Xcode first.', action: 'Move Build to Trash', preview: null,
+      }] : [],
+    ])),
     scan_for_dev_caches: async () => {
       await wait(150);
       return {

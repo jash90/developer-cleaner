@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::fs_size::{measure_dir, scan_dir};
+use crate::removal_progress::{Progress, Stage};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -41,7 +42,7 @@ pub enum Safety {
     NeedsReview,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CleanupMethod {
     /// Delete the directory tree.
@@ -270,7 +271,7 @@ fn prunable_caches(home: &Path) -> Vec<Candidate> {
             safety: Safety::Safe,
             cleanup: external("uv", &["cache", "prune"]),
             note: Some(
-                "Pruned by uv itself, which keeps entries still referenced by environments."
+                "Prune removes unused entries. To clear all entries, choose the full clean option during review."
                     .to_string(),
             ),
         });
@@ -341,7 +342,11 @@ fn versioned_runtimes(home: &Path) -> Vec<Candidate> {
     ] {
         let active = active_node_version();
         for path in older_versions(&nvm_root) {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             if active.as_deref() == Some(name.as_str()) {
                 continue;
             }
@@ -471,11 +476,18 @@ fn display_path(path: &Path, home: &Path) -> String {
 
 #[tauri::command]
 pub async fn scan_for_dev_caches() -> Result<CacheScanResult, String> {
-    collect_targets()
+    tauri::async_runtime::spawn_blocking(collect_targets)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Synchronous core of the scan, kept separate so it can be exercised without a Tauri runtime.
 pub(crate) fn collect_targets() -> Result<CacheScanResult, String> {
+    let (candidates, warnings) = known_targets()?;
+    measure_candidates(candidates, warnings)
+}
+
+fn known_targets() -> Result<(Vec<Candidate>, Vec<String>), String> {
     let home = home_dir().ok_or_else(|| "Could not determine the home directory".to_string())?;
     let mut warnings = Vec::new();
 
@@ -486,8 +498,19 @@ pub(crate) fn collect_targets() -> Result<CacheScanResult, String> {
     candidates.extend(versioned_runtimes(&home));
     candidates.extend(unrotated_logs(&home));
 
-    candidates.retain(|candidate| candidate.path.exists());
+    candidates.retain(|candidate| {
+        candidate
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| !m.is_symlink())
+    });
+    Ok((candidates, warnings))
+}
 
+fn measure_candidates(
+    candidates: Vec<Candidate>,
+    warnings: Vec<String>,
+) -> Result<CacheScanResult, String> {
     // Below this a target is noise in the list rather than a saving worth a click.
     const MIN_WORTH_SHOWING: u64 = 64 * 1024 * 1024;
 
@@ -499,10 +522,7 @@ pub(crate) fn collect_targets() -> Result<CacheScanResult, String> {
                 // A single file needs no walk; its own metadata is the answer.
                 let metadata = std::fs::metadata(&candidate.path).ok();
                 (
-                    metadata
-                        .as_ref()
-                        .map(file_size_of)
-                        .unwrap_or_default(),
+                    metadata.as_ref().map(file_size_of).unwrap_or_default(),
                     metadata.as_ref().and_then(crate::fs_size::modified_unix),
                 )
             } else {
@@ -565,12 +585,104 @@ fn file_size_of(metadata: &std::fs::Metadata) -> crate::fs_size::DirSize {
 }
 
 #[tauri::command]
-pub async fn clean_dev_caches(targets: Vec<CacheCleanRequest>) -> Vec<CacheCleanResult> {
-    targets.into_par_iter().map(clean_one).collect()
+pub async fn clean_dev_caches(
+    targets: Vec<CacheCleanRequest>,
+    progress: Progress,
+) -> Result<Vec<CacheCleanResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (known, _) = known_targets()?;
+        let mut seen = std::collections::HashSet::new();
+        let approved: Vec<_> = targets
+            .into_iter()
+            .map(|request| {
+                let valid = seen.insert(request.path.clone())
+                    && known.iter().any(|c| {
+                        c.id == request.id
+                            && c.path == Path::new(&request.path)
+                            && (c.cleanup == request.cleanup
+                                || matches!(uv_action(&request), Ok(Some("clean"))))
+                    });
+                (request, valid)
+            })
+            .collect();
+        Ok(approved
+            .into_par_iter()
+            .map(|(request, valid)| {
+                if valid {
+                    clean_one(request, &progress)
+                } else {
+                    Stage::Failed.report(&progress, &request.path);
+                    failure(
+                        request,
+                        0,
+                        "Cache changed or action not recognized. Rescan caches.".into(),
+                    )
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
-fn clean_one(request: CacheCleanRequest) -> CacheCleanResult {
+// Keep the lock check in uv, which owns both the lock and the cache layout.
+// The deadline applies only to lock acquisition, never to the cleanup itself.
+fn run_uv_cache(path: &Path, action: &str) -> Result<std::process::Output, String> {
+    if !matches!(action, "prune" | "clean") {
+        return Err("Unsupported uv cache action".into());
+    }
+    let output = Command::new("uv")
+        .args(["cache", action, "--cache-dir"])
+        .arg(path)
+        .env("UV_LOCK_TIMEOUT", "2")
+        .output()
+        .map_err(|error| format!("could not run uv: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stderr.contains("when waiting for lock") {
+        return Err("uv cache is in use. Close the processes using uv and retry. No cache entries were removed.".into());
+    }
+    Ok(output)
+}
+
+fn uv_action(request: &CacheCleanRequest) -> Result<Option<&str>, String> {
+    if request.id != "uv-cache" {
+        return Ok(None);
+    }
+    if let CleanupMethod::ExternalCommand { program, args, .. } = &request.cleanup {
+        if let [cache, action] = args.as_slice() {
+            if program == "uv" && cache == "cache" && matches!(action.as_str(), "clean" | "prune") {
+                return Ok(Some(action));
+            }
+        }
+    }
+    Err("Invalid uv cache request".into())
+}
+
+fn clean_one(request: CacheCleanRequest, progress: &Progress) -> CacheCleanResult {
+    let result = clean_target(request, progress);
+    Stage::finished(result.success).report(progress, &result.path);
+    result
+}
+
+fn clean_target(request: CacheCleanRequest, progress: &Progress) -> CacheCleanResult {
     let path = PathBuf::from(&request.path);
+    let uv = match uv_action(&request) {
+        Ok(Some(action)) => {
+            if home_dir().map(|home| home.join(".cache/uv")).as_ref() != Some(&path)
+                || !path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                return failure(
+                    request,
+                    0,
+                    "Invalid uv cache directory. Rescan caches.".into(),
+                );
+            }
+            Some(action)
+        }
+        Ok(None) => None,
+        Err(reason) => return failure(request, 0, reason),
+    };
+    Stage::Measuring.report(progress, &request.path);
     let method = request.cleanup.clone();
     let before = if path.is_file() {
         std::fs::metadata(&path)
@@ -580,6 +692,13 @@ fn clean_one(request: CacheCleanRequest) -> CacheCleanResult {
         measure_dir(&path).reclaimable
     };
 
+    match &method {
+        CleanupMethod::TruncateFile => Stage::Truncating,
+        CleanupMethod::RemoveDir => Stage::Removing,
+        CleanupMethod::ExternalCommand { .. } if uv == Some("clean") => Stage::Removing,
+        CleanupMethod::ExternalCommand { .. } => Stage::Pruning,
+    }
+    .report(progress, &request.path);
     match method {
         CleanupMethod::TruncateFile => match std::fs::File::create(&path) {
             // File::create truncates without unlinking, so the writing process keeps its
@@ -598,6 +717,7 @@ fn clean_one(request: CacheCleanRequest) -> CacheCleanResult {
         CleanupMethod::RemoveDir => {
             let failures = crate::commands::remove_tree_collecting(&path);
             let leftover = if path.exists() {
+                Stage::Verifying.report(progress, &request.path);
                 measure_dir(&path).reclaimable
             } else {
                 0
@@ -609,15 +729,27 @@ fn clean_one(request: CacheCleanRequest) -> CacheCleanResult {
                 success: failures.is_empty(),
                 removed_bytes: before.saturating_sub(leftover),
                 error: failures.first().map(|failure| {
-                    format!("{} ({} paths could not be removed)", failure.reason, failures.len())
+                    format!(
+                        "{} ({} paths could not be removed)",
+                        failure.reason,
+                        failures.len()
+                    )
                 }),
                 output: None,
             }
         }
 
         CleanupMethod::ExternalCommand { program, args, .. } => {
-            match Command::new(&program).args(&args).output() {
+            let output = match uv {
+                Some(action) => run_uv_cache(&path, action),
+                None => Command::new(&program)
+                    .args(&args)
+                    .output()
+                    .map_err(|error| format!("could not run `{program}`: {error}")),
+            };
+            match output {
                 Ok(output) => {
+                    Stage::Verifying.report(progress, &request.path);
                     let after = measure_dir(&path).reclaimable;
                     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     CacheCleanResult {
@@ -630,11 +762,7 @@ fn clean_one(request: CacheCleanRequest) -> CacheCleanResult {
                         output: (!text.is_empty()).then_some(text),
                     }
                 }
-                Err(error) => failure(
-                    request,
-                    0,
-                    format!("could not run `{program}`: {error}"),
-                ),
+                Err(error) => failure(request, 0, error),
             }
         }
     }
@@ -676,6 +804,44 @@ mod tests {
         ));
         fs::create_dir_all(&root).expect("fixture root should be created");
         root
+    }
+
+    #[test]
+    fn uv_requires_an_explicit_action_and_rejects_force() {
+        let mut request = CacheCleanRequest {
+            id: "uv-cache".into(),
+            path: "/tmp/example".into(),
+            cleanup: external("uv", &["cache", "prune"]),
+        };
+        assert_eq!(uv_action(&request).unwrap(), Some("prune"));
+        request.cleanup = external("uv", &["cache", "clean"]);
+        assert_eq!(uv_action(&request).unwrap(), Some("clean"));
+        request.cleanup = external("uv", &["cache", "clean", "--force"]);
+        assert!(uv_action(&request).is_err());
+        request.cleanup = CleanupMethod::RemoveDir;
+        assert!(uv_action(&request).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires uv on PATH"]
+    fn uv_respects_a_busy_cache_and_can_retry() {
+        let root = TestDirectory(temp_root("uv-lock"));
+        assert!(run_uv_cache(&root.0, "prune").unwrap().status.success());
+        let lock = fs::File::open(root.0.join(".lock")).unwrap();
+        lock.lock().unwrap();
+        let marker = root.0.join("fixture");
+        fs::write(&marker, "keep").unwrap();
+        for action in ["clean", "prune"] {
+            let start = std::time::Instant::now();
+            let error = run_uv_cache(&root.0, action).unwrap_err();
+            assert!(error.contains("in use"));
+            assert!(start.elapsed().as_secs() < 10);
+            assert!(marker.exists());
+        }
+        drop(lock);
+        assert!(run_uv_cache(&root.0, "clean").unwrap().status.success());
+        assert!(!marker.exists());
     }
 
     /// Print what the scan finds on the machine it runs on.
@@ -785,11 +951,14 @@ mod tests {
             fs::metadata(&log).expect("metadata").ino()
         };
 
-        let result = clean_one(CacheCleanRequest {
-            id: "unrotated-log".to_string(),
-            path: log.to_string_lossy().to_string(),
-            cleanup: CleanupMethod::TruncateFile,
-        });
+        let result = clean_one(
+            CacheCleanRequest {
+                id: "unrotated-log".to_string(),
+                path: log.to_string_lossy().to_string(),
+                cleanup: CleanupMethod::TruncateFile,
+            },
+            &crate::removal_progress::silent(),
+        );
 
         assert!(result.success);
         assert_eq!(fs::metadata(&log).expect("still exists").len(), 0);

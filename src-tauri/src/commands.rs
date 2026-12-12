@@ -4,10 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use crate::removal_progress::{Progress, Stage};
 use crate::scan_cancel::{ScanToken, StopCheck, SCAN_STOPPED};
 
 use crate::build_artifacts::{artifact_rejection, candidate_kind, BuildArtifact};
-use crate::fs_size::{measure_dir, scan_dir, DirSize};
+use crate::fs_size::{measure_dir, scan_until, DirSize};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TopPackage {
@@ -452,6 +453,30 @@ fn find_cleanup_paths_until(scan_path: &Path, stop: StopCheck) -> FoundPaths {
         .filter(|path| device_of(path) == root_device)
         .collect();
 
+    // Split a wide second level (e.g. Home/Projects) so one worker
+    // doesn't inherit the entire project collection.
+    let subtrees: Vec<_> = subtrees
+        .into_par_iter()
+        .flat_map_iter(|path| {
+            if stop() {
+                return Vec::new();
+            }
+            if candidate_kind(&path).is_some() || path.ends_with("node_modules") {
+                return vec![path];
+            }
+            let Ok(entries) = fs::read_dir(&path) else {
+                return vec![path];
+            };
+            entries
+                .take_while(|_| !stop())
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .filter(|p| candidate_kind(p).is_some() || !is_skipped_dir(p))
+                .filter(|p| device_of(p) == root_device)
+                .collect()
+        })
+        .collect();
     let mut found = subtrees
         .par_iter()
         .map(|subtree| find_in_subtree(subtree, stop))
@@ -508,7 +533,7 @@ fn find_in_subtree(subtree: &Path, stop: StopCheck) -> FoundPaths {
 }
 
 #[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
+pub(crate) fn device_of(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path)
         .ok()
@@ -518,18 +543,35 @@ fn device_of(path: &Path) -> Option<u64> {
 /// Windows has no cheap device id through std; mounted volumes there get their own drive
 /// letter, which the per-subtree `same_file_system` walk still refuses to cross.
 #[cfg(not(unix))]
-fn device_of(_path: &Path) -> Option<u64> {
+pub(crate) fn device_of(_path: &Path) -> Option<u64> {
     None
 }
 
+#[derive(Serialize)]
+pub(crate) struct ScanRow {
+    folder: Option<NodeModulesFolder>,
+    build: Option<BuildArtifact>,
+    cached: bool,
+}
+
 #[tauri::command]
-pub async fn scan_for_node_modules(path: String) -> Result<ScanResult, String> {
+pub async fn scan_for_node_modules(
+    path: String,
+    quick: Option<bool>,
+    progress: tauri::ipc::Channel<ScanRow>,
+) -> Result<ScanResult, String> {
     // Taken before the work starts, so only a stop sent while this scan runs can end it.
     let token = ScanToken::current();
     // The walk and the size measurement are blocking filesystem work; running them on the
     // async runtime's worker would stall every other command while a large folder is scanned.
     tauri::async_runtime::spawn_blocking(move || {
-        scan_for_node_modules_until(path, &move || token.is_cancelled())
+        let index = crate::scan_index::Index::open(Path::new(&path), !quick.unwrap_or(false));
+        scan_stream(
+            path,
+            &move || token.is_cancelled(),
+            index.as_ref(),
+            Some(&progress),
+        )
     })
     .await
     .map_err(|error| format!("Scan did not finish: {error}"))?
@@ -541,7 +583,21 @@ fn scan_for_node_modules_blocking(path: String) -> Result<ScanResult, String> {
 }
 
 /// A stopped scan returns [`SCAN_STOPPED`], never a partial result.
+#[cfg(test)]
 fn scan_for_node_modules_until(path: String, stop: StopCheck) -> Result<ScanResult, String> {
+    scan_stream(path, stop, None, None)
+}
+
+fn scan_stream(
+    path: String,
+    stop: StopCheck,
+    index: Option<&crate::scan_index::Index>,
+    progress: Option<&tauri::ipc::Channel<ScanRow>>,
+) -> Result<ScanResult, String> {
+    let measure = |p: &Path| match index {
+        Some(i) => i.measure(p, stop),
+        None => (scan_until(p, stop), false),
+    };
     let scan_path = Path::new(&path);
 
     if !scan_path.exists() {
@@ -561,45 +617,66 @@ fn scan_for_node_modules_until(path: String, stop: StopCheck) -> Result<ScanResu
     let node_modules_paths = found.node_modules;
 
     // Calculate sizes in parallel
-    let folders: Vec<NodeModulesFolder> = node_modules_paths
-        .par_iter()
-        .filter(|_| !stop())
-        .map(|path| {
-            let scan = scan_dir(path);
-            let size = scan.size;
-            let parent = path.parent().unwrap_or(path);
-            let top_packages = detect_top_packages(path);
-            NodeModulesFolder {
-                path: path.to_string_lossy().to_string(),
-                size: size.logical,
-                allocated_size: size.allocated,
-                reclaimable_size: size.reclaimable,
-                last_modified: scan.last_modified,
-                parent_project: get_parent_project(path),
-                package_manager: detect_package_manager(parent),
-                top_packages,
-            }
-        })
-        .collect();
-
-    let build_artifacts: Vec<BuildArtifact> = found
-        .build_artifacts
-        .par_iter()
-        .filter(|_| !stop())
-        .filter_map(|path| {
-            let kind = candidate_kind(path)?;
-            let scan = scan_dir(path);
-            Some(BuildArtifact {
-                path: path.to_string_lossy().to_string(),
-                kind,
-                size: scan.size.logical,
-                allocated_size: scan.size.allocated,
-                reclaimable_size: scan.size.reclaimable,
-                last_modified: scan.last_modified,
-                parent_project: get_artifact_project(path),
-            })
-        })
-        .collect();
+    let (folders, build_artifacts): (Vec<NodeModulesFolder>, Vec<BuildArtifact>) = rayon::join(
+        || {
+            node_modules_paths
+                .par_iter()
+                .filter(|_| !stop())
+                .map(|path| {
+                    let (scan, cached) = measure(path);
+                    let size = scan.size;
+                    let parent = path.parent().unwrap_or(path);
+                    let top_packages = detect_top_packages(path);
+                    let folder = NodeModulesFolder {
+                        path: path.to_string_lossy().to_string(),
+                        size: size.logical,
+                        allocated_size: size.allocated,
+                        reclaimable_size: size.reclaimable,
+                        last_modified: scan.last_modified,
+                        parent_project: get_parent_project(path),
+                        package_manager: detect_package_manager(parent),
+                        top_packages,
+                    };
+                    if let Some(channel) = progress.filter(|_| !stop()) {
+                        let _ = channel.send(ScanRow {
+                            folder: Some(folder.clone()),
+                            build: None,
+                            cached,
+                        });
+                    }
+                    folder
+                })
+                .collect()
+        },
+        || {
+            found
+                .build_artifacts
+                .par_iter()
+                .filter(|_| !stop())
+                .filter_map(|path| {
+                    let kind = candidate_kind(path)?;
+                    let (scan, cached) = measure(path);
+                    let build = BuildArtifact {
+                        path: path.to_string_lossy().to_string(),
+                        kind,
+                        size: scan.size.logical,
+                        allocated_size: scan.size.allocated,
+                        reclaimable_size: scan.size.reclaimable,
+                        last_modified: scan.last_modified,
+                        parent_project: get_artifact_project(path),
+                    };
+                    if let Some(channel) = progress.filter(|_| !stop()) {
+                        let _ = channel.send(ScanRow {
+                            folder: None,
+                            build: Some(build.clone()),
+                            cached,
+                        });
+                    }
+                    Some(build)
+                })
+                .collect()
+        },
+    );
 
     if stop() {
         return Err(SCAN_STOPPED.to_string());
@@ -637,6 +714,43 @@ fn is_owned_by_other_user(_path: &Path) -> bool {
     false
 }
 
+/// Split a single wide tree across the same Rayon pool as multi-folder deletes.
+/// Anchor every child operation to the open directory, so replacing the root
+/// with a symlink cannot redirect a worker to another tree.
+#[cfg(unix)]
+fn remove_parallel(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let dir = cap_std::fs::Dir::from_std_file(handle);
+    let mut entries = dir.entries()?;
+    // Collect before modifying the directory. Bound memory for huge flat caches.
+    const LIMIT: usize = 8192;
+    let children = entries
+        .by_ref()
+        .take(LIMIT + 1)
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.file_name(), entry.file_type()?.is_dir()))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if !(4..=LIMIT).contains(&children.len()) {
+        return fs::remove_dir_all(root);
+    }
+
+    children.into_par_iter().try_for_each(|(name, directory)| {
+        if directory {
+            dir.remove_dir_all(name)
+        } else {
+            dir.remove_file(name)
+        }
+    })?;
+    fs::remove_dir(root)
+}
+
 /// Delete a tree, continuing past individual failures instead of aborting on the first.
 ///
 /// `fs::remove_dir_all` stops at the first error and reports only that error, which reads
@@ -645,14 +759,11 @@ fn is_owned_by_other_user(_path: &Path) -> bool {
 pub(crate) fn remove_tree_collecting(root: &Path) -> Vec<FailedPath> {
     let mut failures = Vec::new();
 
-    // The overwhelmingly common case is that nothing is in the way, and `remove_dir_all` does
-    // it in one call rather than a `contents_first` walk that stats every entry on the way to
-    // unlinking it. The walk below is what produces the per-path report, so it is kept for
-    // exactly the case that needs it: something refused to go.
-    //
-    // This does not reduce filesystem events — every unlink is still one event either way — it
-    // removes the traversal that was paying for a report nobody needed.
-    if fs::remove_dir_all(root).is_ok() {
+    #[cfg(unix)]
+    let removed = remove_parallel(root);
+    #[cfg(not(unix))]
+    let removed = fs::remove_dir_all(root);
+    if removed.is_ok() {
         return failures;
     }
 
@@ -666,7 +777,11 @@ pub(crate) fn remove_tree_collecting(root: &Path) -> Vec<FailedPath> {
     }
 
     // contents_first so files and nested directories go before their parents.
-    for entry in WalkDir::new(root).contents_first(true).into_iter() {
+    for entry in WalkDir::new(root)
+        .follow_root_links(false)
+        .contents_first(true)
+        .into_iter()
+    {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -700,10 +815,10 @@ pub(crate) fn remove_tree_collecting(root: &Path) -> Vec<FailedPath> {
 }
 
 #[tauri::command]
-pub async fn delete_folders(paths: Vec<String>) -> Vec<DeleteResult> {
+pub async fn delete_folders(paths: Vec<String>, progress: Progress) -> Vec<DeleteResult> {
     let requested = paths.clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        delete_checked(paths, delete_target_rejection)
+        delete_checked(paths, delete_target_rejection, &progress)
     })
     .await
     {
@@ -765,59 +880,74 @@ pub(crate) fn rejected(path: String, reason: String) -> DeleteResult {
 pub(crate) fn delete_checked(
     paths: Vec<String>,
     rejection: fn(&Path) -> Option<String>,
+    progress: &Progress,
 ) -> Vec<DeleteResult> {
     paths
         .into_par_iter()
         .map(|path| {
-            let path_ref = Path::new(&path);
-
-            // Checked before measuring too: a rejected path must not even be walked.
-            if let Some(reason) = rejection(path_ref) {
-                return rejected(path, reason);
-            }
-
-            let checked = DirIdentity::of(path_ref);
-
-            // Measure before deleting: afterwards there is nothing left to measure, and
-            // reporting "freed 0 bytes" for a successful delete would be worse than useless.
-            let before = measure_dir_size(path_ref);
-
-            // Measuring a large folder takes seconds; check again that the same folder is still
-            // there and still passes, so the delete runs on what was checked.
-            if DirIdentity::of(path_ref) != checked {
-                return rejected(
-                    path,
-                    "Refusing to delete: the folder was replaced while it was being measured"
-                        .to_string(),
-                );
-            }
-            if let Some(reason) = rejection(path_ref) {
-                return rejected(path, reason);
-            }
-            let failures = remove_tree_collecting(path_ref);
-            // A clean delete leaves nothing behind, so the second full walk is only paid for
-            // when something survived and the freed figure has to subtract it.
-            let leftover = if failures.is_empty() {
-                0
-            } else {
-                measure_dir_size(path_ref).reclaimable
-            };
-
-            let removed_bytes = before.reclaimable.saturating_sub(leftover);
-            let foreign_owner = failures
-                .iter()
-                .any(|failure| is_owned_by_other_user(Path::new(&failure.path)));
-
-            DeleteResult {
-                success: failures.is_empty(),
-                error: failures.first().map(|failure| failure.reason.clone()),
-                sudo_hint: foreign_owner.then(|| format!("sudo rm -rf {}", shell_quote(&path))),
-                path,
-                removed_bytes,
-                failed_paths: failures,
-            }
+            let result = delete_one_checked(path, rejection, progress);
+            Stage::finished(result.success).report(progress, &result.path);
+            result
         })
         .collect()
+}
+
+fn delete_one_checked(
+    path: String,
+    rejection: fn(&Path) -> Option<String>,
+    progress: &Progress,
+) -> DeleteResult {
+    Stage::Checking.report(progress, &path);
+    let path_ref = Path::new(&path);
+
+    // Checked before measuring too: a rejected path must not even be walked.
+    if let Some(reason) = rejection(path_ref) {
+        return rejected(path, reason);
+    }
+
+    let checked = DirIdentity::of(path_ref);
+
+    // Measure before deleting: afterwards there is nothing left to measure, and
+    // reporting "freed 0 bytes" for a successful delete would be worse than useless.
+    Stage::Measuring.report(progress, &path);
+    let before = measure_dir_size(path_ref);
+
+    // Measuring a large folder takes seconds; check again that the same folder is still
+    // there and still passes, so the delete runs on what was checked.
+    Stage::Checking.report(progress, &path);
+    if DirIdentity::of(path_ref) != checked {
+        return rejected(
+            path,
+            "Refusing to delete: the folder was replaced while it was being measured".to_string(),
+        );
+    }
+    if let Some(reason) = rejection(path_ref) {
+        return rejected(path, reason);
+    }
+    Stage::Removing.report(progress, &path);
+    let failures = remove_tree_collecting(path_ref);
+    // A clean delete leaves nothing behind, so the second full walk is only paid for
+    // when something survived and the freed figure has to subtract it.
+    let leftover = if failures.is_empty() {
+        0
+    } else {
+        Stage::Verifying.report(progress, &path);
+        measure_dir_size(path_ref).reclaimable
+    };
+
+    let removed_bytes = before.reclaimable.saturating_sub(leftover);
+    let foreign_owner = failures
+        .iter()
+        .any(|failure| is_owned_by_other_user(Path::new(&failure.path)));
+
+    DeleteResult {
+        success: failures.is_empty(),
+        error: failures.first().map(|failure| failure.reason.clone()),
+        sudo_hint: foreign_owner.then(|| format!("sudo rm -rf {}", shell_quote(&path))),
+        path,
+        removed_bytes,
+        failed_paths: failures,
+    }
 }
 
 /// What tells one directory apart from another put at the same path: device and inode on Unix.
@@ -895,6 +1025,60 @@ mod tests {
         root
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn parallel_delete_leaves_external_symlink_targets_intact() {
+        use std::os::unix::fs::symlink;
+        let root = TestDirectory(temp_root("parallel-links"));
+        let modules = root.0.join("node_modules");
+        let outside = root.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+        for n in 0..8 {
+            let child = modules.join(n.to_string());
+            fs::create_dir_all(&child).unwrap();
+            symlink(&outside, child.join("link")).unwrap();
+        }
+        symlink(&outside, modules.join("link")).unwrap();
+        fs::write(modules.join("file"), b"file").unwrap();
+        super::remove_parallel(&modules).unwrap();
+        assert!(!modules.exists());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    #[ignore = "creates and deletes thousands of temporary files"]
+    fn benchmark_cleanup() {
+        use std::time::Instant;
+
+        for _ in 0..5 {
+            let root = TestDirectory(temp_root("benchmark"));
+            let modules = root.0.join("node_modules");
+            for package in 0..256 {
+                let dir = modules.join(format!("pkg-{package}/lib"));
+                fs::create_dir_all(&dir).unwrap();
+                for file in 0..64 {
+                    fs::write(dir.join(format!("{file}.js")), b"x").unwrap();
+                }
+            }
+
+            let start = Instant::now();
+            let scan = super::scan_for_node_modules_blocking(root.0.to_string_lossy().into_owned())
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(scan.total_size, 256 * 64);
+            let start = Instant::now();
+            let results = delete_checked(
+                vec![modules.to_string_lossy().into_owned()],
+                delete_target_rejection,
+                &crate::removal_progress::silent(),
+            );
+            eprintln!("scan {elapsed:?}, delete {:?}", start.elapsed());
+            assert!(results[0].success && !modules.exists());
+            assert_eq!(results[0].removed_bytes, scan.total_reclaimable_size);
+        }
+    }
+
     #[test]
     fn a_stopped_scan_returns_no_partial_result() {
         let root = TestDirectory(temp_root("stopped-scan"));
@@ -930,7 +1114,11 @@ mod tests {
     }
 
     fn delete_folders_blocking(paths: Vec<String>) -> Vec<super::DeleteResult> {
-        delete_checked(paths, delete_target_rejection)
+        delete_checked(
+            paths,
+            delete_target_rejection,
+            &crate::removal_progress::silent(),
+        )
     }
 
     fn delete_one(path: &Path) -> super::DeleteResult {
@@ -1276,6 +1464,46 @@ mod tests {
     }
 
     #[test]
+    fn removal_progress_tracks_parallel_success_and_rejection() {
+        use std::sync::mpsc;
+
+        let root = TestDirectory(temp_root("progress"));
+        let target = root.0.join("node_modules");
+        let protected = root.0.join("keep");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("content"), vec![1u8; 8192]).unwrap();
+        fs::create_dir(&protected).unwrap();
+        let bytes = super::measure_dir_size(&target).reclaimable;
+        let (sender, receiver) = mpsc::channel();
+        let channel = super::Progress::new(move |body| {
+            sender
+                .send(body.deserialize::<serde_json::Value>().unwrap())
+                .unwrap();
+            Ok(())
+        });
+        let paths = [&target, &protected].map(|path| path.to_string_lossy().to_string());
+        let results = delete_checked(paths.to_vec(), delete_target_rejection, &channel);
+        assert!(results[0].success);
+        assert_eq!(results[0].removed_bytes, bytes);
+        assert!(!results[1].success);
+        assert_eq!(results[1].removed_bytes, 0);
+        assert!(protected.exists());
+        let events: Vec<_> = receiver.try_iter().collect();
+        let stages = |path: &str| {
+            events
+                .iter()
+                .filter(|event| event["path"] == path)
+                .map(|event| event["stage"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            stages(&paths[0]),
+            ["checking", "measuring", "checking", "removing", "succeeded"]
+        );
+        assert_eq!(stages(&paths[1]), ["checking", "failed"]);
+    }
+
+    #[test]
     fn delete_removes_node_modules_and_reports_freed_bytes() {
         let root = temp_root("delete-ok");
         let _cleanup = TestDirectory(root.clone());
@@ -1312,5 +1540,40 @@ mod tests {
         found.sort();
 
         assert_eq!(found, vec![separate, outer]);
+    }
+}
+
+#[test]
+#[ignore = "read-only measurement of a manually chosen folder"]
+fn compare_repeat_scans() {
+    let root = std::env::var("CLEANER_SCAN_ROOT").expect("Choose CLEANER_SCAN_ROOT");
+    let mut previous = None;
+    for full in [true, false] {
+        let started = std::time::Instant::now();
+        let index = crate::scan_index::Index::open(Path::new(&root), full);
+        let result = scan_stream(root.clone(), &|| false, index.as_ref(), None).unwrap();
+        let rows: std::collections::BTreeMap<_, _> = result
+            .folders
+            .iter()
+            .map(|f| (&f.path, f.size))
+            .chain(result.build_artifacts.iter().map(|f| (&f.path, f.size)))
+            .map(|(p, s)| (p.clone(), s))
+            .collect();
+        eprintln!(
+            "full={full} indexed={} elapsed={:?} modules={} builds={}",
+            index.is_some(),
+            started.elapsed(),
+            result.folders.len(),
+            result.build_artifacts.len()
+        );
+        if let Some(old) = previous {
+            let old: std::collections::BTreeMap<String, u64> = old;
+            eprintln!(
+                "missing or changed={} added={}",
+                old.iter().filter(|(p, s)| rows.get(*p) != Some(*s)).count(),
+                rows.keys().filter(|p| !old.contains_key(*p)).count()
+            )
+        }
+        previous = Some(rows);
     }
 }

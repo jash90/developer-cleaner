@@ -1,12 +1,13 @@
 import type { ArtifactKind, CacheKind, CacheTarget } from '../types';
 
-/** The four things this app cleans, in the order the overview shows them. */
-export type CategoryId = 'build' | 'caches' | 'worktrees' | 'node';
+/** Cleanup categories, in the order the overview shows them. */
+export type CategoryId = 'build' | 'caches' | 'worktrees' | 'node' | 'tools';
 
-export const CATEGORY_ORDER: CategoryId[] = ['build', 'caches', 'worktrees', 'node'];
+export const CATEGORY_ORDER: CategoryId[] = ['build', 'caches', 'worktrees', 'node', 'tools'];
 
 /** Label and colour per category. The colour marks the category on the disk bar and the cards. */
 export const CATEGORIES: Record<CategoryId, { label: string; color: string }> = {
+  tools: { label: 'Developer tools', color: '#8b5cf6' },
   node: { label: 'node_modules', color: '#3b82f6' },
   build: { label: 'Build folders', color: '#f97316' },
   worktrees: { label: 'Merged worktrees', color: '#eab308' },

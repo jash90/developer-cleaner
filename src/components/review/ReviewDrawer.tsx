@@ -1,3 +1,5 @@
+import type { ToolTarget } from '../../hooks/useToolInventory';
+import { ToolReview } from './ToolReview';
 import { useEffect, useRef, useState } from 'react';
 import type { BuildArtifact, CacheTarget, MergedWorktree, NodeModulesFolder } from '../../types';
 import { BUILD_KINDS, CATEGORIES, cacheMethodLabel, shortenHome } from '../../utils/categories';
@@ -6,6 +8,7 @@ import { formatSize } from '../../utils/formatSize';
 import { ReviewGroup } from './ReviewGroup';
 
 export interface ReviewSelection {
+  tools: ToolTarget[];
   nodeModules: NodeModulesFolder[];
   buildArtifacts: BuildArtifact[];
   worktrees: MergedWorktree[];
@@ -13,6 +16,8 @@ export interface ReviewSelection {
 }
 
 interface ReviewDrawerProps {
+  project: string | null;
+  conflict: string | null;
   isOpen: boolean;
   selection: ReviewSelection;
   totalCount: number;
@@ -22,12 +27,13 @@ interface ReviewDrawerProps {
   needingConsent: MergedWorktree[];
   canDelete: boolean;
   onToggle: {
+    tool: (id: string) => void;
     node: (path: string) => void;
     build: (path: string) => void;
     worktree: (path: string) => void;
     cache: (path: string) => void;
   };
-  onConfirm: () => void;
+  onConfirm: (clearUvPath: string | null) => void;
   onClose: () => void;
 }
 
@@ -38,6 +44,7 @@ export function ReviewDrawer(props: ReviewDrawerProps) {
 }
 
 function ReviewDrawerBody({
+  project, conflict,
   selection,
   totalCount,
   totalSize,
@@ -48,6 +55,10 @@ function ReviewDrawerBody({
   onConfirm,
   onClose,
 }: ReviewDrawerProps) {
+  const [approved, setApproved] = useState<Set<string>>(new Set());
+  const pending = selection.tools.filter(item => !approved.has(item.id)).length;
+  const [clearUv, setClearUv] = useState(false);
+  const uv = selection.caches.find((target) => target.id === 'uv-cache');
   const panel = useRef<HTMLElement>(null);
   // Taken while rendering, before "Keep Everything" takes focus, so closing can give it back.
   const [opener] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
@@ -120,7 +131,7 @@ function ReviewDrawerBody({
       >
         <div className="px-5 pt-5 pb-3 border-b border-slate-200">
           <h2 id="review-title" className="text-[16px] font-semibold tabular-nums">
-            Review {totalCount} {totalCount === 1 ? 'item' : 'items'} · {sizeIsEstimate ? 'at least ' : ''}{formatSize(totalSize)}
+            Review {totalCount} {totalCount === 1 ? 'item' : 'items'}{totalCount > selection.tools.length && <> · {sizeIsEstimate ? 'at least ' : ''}{formatSize(totalSize)}</>}
           </h2>
           <p className="text-[12px] text-slate-500">
             Everything you picked on any screen, in one place. Untick to keep something.
@@ -135,6 +146,20 @@ function ReviewDrawerBody({
           className="flex-1 min-h-0 overflow-y-auto px-5 text-[12.5px] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40"
         >
           {totalCount === 0 && <p className="py-6 text-slate-500">Nothing is selected.</p>}
+          {selection.tools.length > 0 && <>
+            <h3 className="font-semibold mt-4">Developer tools · {selection.tools.length}</h3>
+            <p className="text-slate-500">Tool sizes are excluded from estimated savings. Moving files to Trash frees space after you empty it.</p>
+            {selection.tools.map(item => (
+              <ToolReview key={item.id} item={item} project={project}
+                confirmed={approved.has(item.id)} onUntick={() => onToggle.tool(item.id)}
+                onConfirm={checked => setApproved(previous => {
+                  const next = new Set(previous);
+                  if (checked) next.add(item.id);
+                  else next.delete(item.id);
+                  return next;
+                })} />
+            ))}
+          </>}
           <ReviewGroup
             title="node_modules"
             color={CATEGORIES.node.color}
@@ -182,11 +207,25 @@ function ReviewDrawerBody({
             <ul className="space-y-1">
               {selection.caches.map((target) => (
                 <li key={target.path}>
-                  <b className="text-slate-800">{target.label}</b> — <span className="font-mono text-[11px]">{cacheMethodLabel(target)}</span>
-                  {target.note && <span className="block text-amber-800">{target.note}</span>}
+                  <b className="text-slate-800">{target.label}</b> — <span className="font-mono text-[11px]">{target === uv && clearUv ? 'uv cache clean' : cacheMethodLabel(target)}</span>
+                  {target !== uv && target.note && <span className="block text-amber-800">{target.note}</span>}
                 </li>
               ))}
             </ul>
+            {uv && (
+              <label className="my-2 flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-amber-950">
+                <input type="checkbox" className="mt-0.5" checked={clearUv}
+                  onChange={(event) => setClearUv(event.target.checked)} />
+                <span>
+                  <b>Clear the entire uv cache ({formatSize(uv.allocated_size)})</b>
+                  <span className="block">
+                    {clearUv
+                      ? 'All cached packages will be removed. Future installs may need to download or rebuild them.'
+                      : 'By default, uv only prunes unused entries. This may free no space.'}
+                  </span>
+                </span>
+              </label>
+            )}
             <p className="mt-1">
               Re-downloaded on demand. A prune keeps whatever is still referenced; logs are emptied in place.
             </p>
@@ -210,11 +249,16 @@ function ReviewDrawerBody({
           </ReviewGroup>
         </div>
 
+        {(conflict || pending > 0) && (
+          <p role="status" className="px-5 pt-3 text-xs text-amber-800">
+            {conflict || `Confirm each tool action above · ${pending} remaining`}
+          </p>
+        )}
         <ReviewActions
           key={consentKey}
           needingConsent={needingConsent}
-          canConfirm={canDelete && totalCount > 0}
-          onConfirm={onConfirm}
+          canConfirm={canDelete && totalCount > 0 && pending === 0 && !conflict}
+          onConfirm={() => onConfirm(clearUv && uv ? uv.path : null)}
           onClose={onClose}
         />
       </aside>

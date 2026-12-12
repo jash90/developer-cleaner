@@ -269,3 +269,29 @@ test("guardSelection passes rows that still qualify and never selects for a revi
     [],
   );
 });
+
+import { toolConflict, toolSuggestions } from "./toolSelection.ts";
+
+test("tool suggestions select one identified operation per group and skip protected or destructive actions", () => {
+  const example = { id: "pip", label: "pip downloads", group: "packages", action: "pip cache purge", bytes: 42 };
+  const rows = [
+    { ...example, action: null },
+    { ...example, group: "devices", label: "iPhone", action: "simctl delete" },
+    { ...example, group: "rust", label: "nightly", action: "rustup toolchain uninstall" },
+    { ...example, group: "apple", label: "Xcode · Test", bytes: 0 },
+    example,
+    { ...example, id: "conda", label: "Conda archives" },
+  ];
+  assert.deepEqual(toolSuggestions(rows).map(row => row.action), [{ type: "tool", id: "pip" }]);
+});
+
+test("review rejects nested or identical tool targets in either order without confusing sibling paths", () => {
+  const parent = { label: "Pods", path: "/Library/Pods" };
+  const child = { label: "One dependency", path: "/Library/Pods/Release/a" };
+  assert.ok(toolConflict([parent, child], []));
+  assert.ok(toolConflict([child, parent], []));
+  assert.ok(toolConflict([parent], [parent.path]));
+  assert.ok(toolConflict([child], [parent.path]));
+  assert.equal(toolConflict([parent], ["/Library/Pods-old"]), null);
+  assert.equal(toolConflict([{ label: "Docker", path: "" }], ["/Library"]), null);
+});

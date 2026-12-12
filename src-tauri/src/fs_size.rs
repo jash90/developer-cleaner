@@ -10,6 +10,7 @@
 //!   hardlinked from outside the scanned tree (every `node_modules` under pnpm or bun)
 //!   keeps its blocks alive after the delete, so it contributes zero.
 
+use crate::scan_cancel::StopCheck;
 use std::collections::HashMap;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -154,77 +155,150 @@ pub struct DirScan {
 /// rayon chunks big enough to be worth scheduling.
 const STAT_CHUNK: usize = 4096;
 
-/// Measure a directory tree without crossing filesystem boundaries.
-///
-/// Staying on one filesystem matters on macOS: simulator runtimes mount their own APFS
-/// volumes under `/Library/Developer/CoreSimulator/Volumes`, and a scan that follows them
-/// bills a foreign volume's contents to the folder being measured.
-///
-/// Size and modification time come out of the same pass. They used to be two full walks of the
-/// same tree, one per number, which on a large folder meant reading several million directory
-/// entries twice over to answer two questions about the same files.
-pub fn scan_dir(path: &Path) -> DirScan {
-    let mut walker = WalkDir::new(path).same_file_system(true).into_iter();
-    let mut totals = SizeAcc::default();
-    let mut newest: Option<i64> = None;
-    let mut batch: Vec<walkdir::DirEntry> = Vec::with_capacity(STAT_CHUNK);
+#[derive(Default)]
+struct PartialScan {
+    totals: SizeAcc,
+    newest: Option<i64>,
+}
 
-    loop {
-        batch.clear();
-        // Counted separately from `batch.len()`: a batch of nothing but unreadable entries is
-        // still progress, and treating it as the end of the walk would truncate the scan.
-        let mut yielded = 0usize;
-        for entry in walker.by_ref() {
-            yielded += 1;
-            if let Ok(entry) = entry {
-                batch.push(entry);
-            }
-            if yielded == STAT_CHUNK {
-                break;
-            }
+impl PartialScan {
+    fn record(&mut self, metadata: &std::fs::Metadata, age: bool) {
+        if metadata.is_file() {
+            self.totals.add(file_facts(metadata));
         }
-        if yielded == 0 {
-            break;
+        if age {
+            self.newest = newer(self.newest, modified_unix(metadata));
         }
-
-        let (batch_totals, batch_newest) = batch
-            .par_iter()
-            .filter_map(|entry| {
-                entry
-                    .metadata()
-                    .ok()
-                    .map(|metadata| (entry.file_type().is_file(), metadata))
-            })
-            .fold(
-                || (SizeAcc::default(), None::<i64>),
-                |(mut totals, newest), (is_file, metadata)| {
-                    if is_file {
-                        totals.add(file_facts(&metadata));
-                    }
-                    // Directories count towards age but not towards size: a tree whose files
-                    // are old but whose folders were touched yesterday is not fresh.
-                    let seen = newer(newest, modified_unix(&metadata));
-                    (totals, seen)
-                },
-            )
-            .reduce(
-                || (SizeAcc::default(), None::<i64>),
-                |(totals, left), (other, right)| (totals.merge(other), newer(left, right)),
-            );
-
-        totals = totals.merge(batch_totals);
-        newest = newer(newest, batch_newest);
     }
 
-    DirScan {
-        size: totals.finish(),
-        last_modified: newest,
+    fn merge(self, other: Self) -> Self {
+        Self {
+            totals: self.totals.merge(other.totals),
+            newest: newer(self.newest, other.newest),
+        }
+    }
+
+    fn finish(self) -> DirScan {
+        DirScan {
+            size: self.totals.finish(),
+            last_modified: self.newest,
+        }
     }
 }
 
-/// Size only, for the callers that never ask about age.
+/// Keep directory enumeration parallel near the top of wide trees. Deeper
+/// levels use the iterative walker to bound stack and open directory usage.
+/// Merge inode counts before finishing, even across independent subtrees.
+#[cfg(unix)]
+fn scan_children(
+    path: &Path,
+    device: u64,
+    depth: usize,
+    age: bool,
+    stop: StopCheck,
+) -> PartialScan {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return PartialScan::default();
+    };
+    let mut entries = entries.flatten();
+    let mut result = PartialScan::default();
+    let mut batch = Vec::new();
+    loop {
+        if stop() {
+            return PartialScan::default();
+        }
+        batch.extend(entries.by_ref().take(STAT_CHUNK));
+        if batch.is_empty() {
+            return result;
+        }
+        let part = batch
+            .par_iter()
+            .with_min_len(if depth == 1 { 16 } else { 1 })
+            .fold(PartialScan::default, |mut acc, entry| {
+                let Ok(metadata) = entry.metadata() else {
+                    return acc;
+                };
+                if metadata.is_dir() && metadata.dev() == device {
+                    if depth == 1 {
+                        #[cfg(target_os = "macos")]
+                        if age {
+                            if let Some(scan) = bulk::tree(&entry.path(), stop) {
+                                return acc.merge(scan);
+                            }
+                        }
+                        return acc.merge(walk(&entry.path(), age, false, stop));
+                    }
+                    acc = acc.merge(scan_children(&entry.path(), device, depth - 1, age, stop));
+                }
+                acc.record(&metadata, age);
+                acc
+            })
+            .reduce(PartialScan::default, PartialScan::merge);
+        result = result.merge(part);
+        batch.clear();
+    }
+}
+
+fn scan(path: &Path, age: bool, stop: StopCheck) -> DirScan {
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.is_dir() {
+            let mut result = scan_children(path, metadata.dev(), 3, age, stop);
+            result.record(&metadata, age);
+            return result.finish();
+        }
+    }
+    walk(path, age, true, stop).finish()
+}
+
+fn walk(path: &Path, age: bool, follow_root: bool, stop: StopCheck) -> PartialScan {
+    let mut entries = WalkDir::new(path)
+        .follow_root_links(follow_root)
+        .same_file_system(true)
+        .into_iter()
+        .flatten();
+    let mut result = PartialScan::default();
+    let mut batch = Vec::new();
+    loop {
+        if stop() {
+            return PartialScan::default();
+        }
+        batch.extend(entries.by_ref().take(STAT_CHUNK));
+        if batch.is_empty() {
+            return result;
+        }
+        let part = batch
+            .par_iter()
+            .with_min_len(64)
+            .fold(PartialScan::default, |mut acc, entry| {
+                if age || entry.file_type().is_file() {
+                    if let Ok(metadata) = entry.metadata() {
+                        acc.record(&metadata, age);
+                    }
+                }
+                acc
+            })
+            .reduce(PartialScan::default, PartialScan::merge);
+        result = result.merge(part);
+        batch.clear();
+    }
+}
+
+/// Measure size and age without crossing filesystem boundaries.
+pub fn scan_dir(path: &Path) -> DirScan {
+    scan(path, true, &|| false)
+}
+
+pub(crate) fn scan_until(path: &Path, stop: StopCheck) -> DirScan {
+    scan(path, true, stop)
+}
+
+/// Deletion only needs file sizes, not modification times.
 pub fn measure_dir(path: &Path) -> DirSize {
-    scan_dir(path).size
+    scan(path, false, &|| false).size
 }
 
 fn newer(left: Option<i64>, right: Option<i64>) -> Option<i64> {
@@ -271,6 +345,24 @@ mod tests {
         ));
         fs::create_dir_all(&root).expect("fixture root should be created");
         root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_across_parallel_subtrees_and_deep_walks_count_once() {
+        let root = TestDirectory(temp_root("parallel-links"));
+        let deep = root.0.join("a/b/c/d");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir(root.0.join("other")).unwrap();
+        let file = deep.join("file");
+        fs::write(&file, vec![1; 8192]).unwrap();
+        fs::hard_link(&file, root.0.join("other/link")).unwrap();
+        std::os::unix::fs::symlink(&deep, root.0.join("alias")).unwrap();
+        let scan = scan_dir(&root.0);
+        assert_eq!(scan.size.logical, 8192);
+        assert_eq!(scan.size.reclaimable, scan.size.allocated);
+        assert_eq!(scan.size, measure_dir(&root.0));
+        assert_eq!(scan, walk(&root.0, true, true, &|| false).finish());
     }
 
     #[test]
@@ -415,3 +507,6 @@ mod tests {
         assert!((now - stamp).abs() < 60, "stamp should be recent: {stamp}");
     }
 }
+
+#[cfg(target_os = "macos")]
+mod bulk;

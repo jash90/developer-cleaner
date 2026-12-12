@@ -1,3 +1,5 @@
+import { toolConflict, toolSuggestions } from '../utils/toolSelection';
+import { useToolInventory } from './useToolInventory';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -19,6 +21,7 @@ import {
   runUnifiedCleanup,
   worktreesNeedingConsent,
 } from '../utils/cleanupSummary';
+import { createRemovalProgress, type RemovalProgress } from '../utils/removalProgress';
 import { formatSize } from '../utils/formatSize';
 import { isPruneTarget } from '../utils/categories';
 import { computeSuggestions, guardSelection, type Suggestion } from '../utils/suggestions';
@@ -44,6 +47,10 @@ function toReclaimable(item: { path: string; reclaimable_size: number }) {
 }
 
 export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
+  const tools = useToolInventory();
+  const { scan: scanTools, stop: stopTools, clear: clearTools, toggle: toggleTool,
+    selected: selectedTools, selectedIds: selectedToolIds, refresh: refreshTools } = tools;
+  const [toolErrors, setToolErrors] = useState<string[]>([]);
   const nodeModules = useNodeModules();
   const buildArtifacts = useBuildArtifacts();
   const mergedWorktrees = useMergedWorktrees();
@@ -52,7 +59,9 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
   const deleteBuildArtifacts = buildArtifacts.deleteSelected;
   const reconcileBuildArtifacts = buildArtifacts.reconcileAfterCleanup;
   const clearBuildArtifactsError = buildArtifacts.clearError;
-  const scanMergedWorktrees = mergedWorktrees.scan;
+  const [quick, setQuick] = useState(true);
+  const scanGit = mergedWorktrees.scan;
+  const scanMergedWorktrees = useCallback((path: string) => scanGit(path, quick), [scanGit, quick]);
   const deleteNodeModules = nodeModules.deleteSelected;
   const reconcileNodeModules = nodeModules.reconcileAfterCleanup;
   const deleteMergedWorktrees = mergedWorktrees.deleteSelected;
@@ -73,7 +82,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
   const [lastReport, setLastReport] = useState<string[] | null>(null);
   const [scanPath, setScanPath] = useState<string | null>(null);
   const [isSelectingDirectory, setIsSelectingDirectory] = useState(false);
-  const [isCoordinatingDeletion, setIsCoordinatingDeletion] = useState(false);
+  const [removalProgress, setRemovalProgress] = useState<RemovalProgress | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
   const deletionInProgress = useRef(false);
   // Menu bar counts from before the list was last rebuilt describe a different moment, so only
@@ -95,11 +104,11 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     replaceBuildArtifacts([]);
     const startedAt = Date.now();
     setFolderScanTiming({ startedAt, expectedMs: readLastScanDuration(path) });
-    const result = await scanNodeModulesOnly(path);
+    const result = await scanNodeModulesOnly(path, quick, replaceBuildArtifacts);
     if (result) saveLastScanDuration(path, Date.now() - startedAt);
     setFoldersListedAt(Date.now());
     replaceBuildArtifacts(result?.build_artifacts ?? []);
-  }, [replaceBuildArtifacts, scanNodeModulesOnly]);
+  }, [replaceBuildArtifacts, scanNodeModulesOnly, quick]);
 
   useEffect(() => {
     const unlisten = listen<TrayStats>('tray-stats', (event) => {
@@ -114,7 +123,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
   // instead of waiting for the slowest one. `isScanning` is the union, for disabling actions.
   const isScanningFolders = nodeModules.isScanning;
   const isScanningWorktrees = mergedWorktrees.isScanning;
-  const isScanning = isSelectingDirectory || isScanningFolders || isScanningWorktrees;
+  const isScanning = isSelectingDirectory || isScanningFolders || isScanningWorktrees || tools.scanningProject;
 
   // Stop ends the folder and worktree scans running now (each returns "stopped" and shows
   // nothing partial); the caches scan is short and is left to finish. A scan started later
@@ -125,10 +134,11 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
   const [stopGate] = useState(() => createStopGate(() => invoke('cancel_scan')));
   const stopScan = useCallback(() => {
     setStopRequested(true);
+    stopTools();
     void stopGate.stop().catch(() => setStopRequested(false));
-  }, [stopGate]);
+  }, [stopGate, stopTools]);
   const scanStopped = !isScanningFolders && !isScanningWorktrees
-    && (nodeModules.wasStopped || mergedWorktrees.wasStopped);
+    && (nodeModules.wasStopped || mergedWorktrees.wasStopped || tools.errors.some(key => tools.results[key]?.error === 'Scan stopped'));
   // Whether each list is a finished answer; an empty list means "none found" only when ready.
   const folderListState = listState({
     scanPath,
@@ -142,13 +152,16 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     stopped: mergedWorktrees.wasStopped,
     failed: mergedWorktrees.scanFailed,
   });
-  const isDeleting = isCoordinatingDeletion
+  const isDeleting = removalProgress !== null
     || nodeModules.isDeleting
     || buildArtifacts.isDeleting
     || mergedWorktrees.isDeleting
     || isCleaningCaches;
   // Kept apart from `isScanning`, which drives the full-page scan screen for the folder scan.
-  const canDelete = !isDeleting && !isScanning && !isScanningCaches;
+  const conflict = toolConflict(selectedTools, [
+    ...nodeModules.selectedPaths, ...buildArtifacts.selectedPaths, ...mergedWorktrees.selectedPaths, ...selectedCachePaths,
+  ]);
+  const canDelete = !isDeleting && !isScanning && !isScanningCaches && !conflict;
 
   const selectedCaches = useMemo(
     () => cacheTargets.filter((target) => selectedCachePaths.has(target.path)),
@@ -157,7 +170,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
 
   // Totals count what a delete frees (`reclaimable_size`), the figure each row shows; the
   // logical size counts hard-linked and sparse data that deleting does not give back.
-  const summary = useMemo(() => createCleanupSummary({
+  const baseSummary = useMemo(() => createCleanupSummary({
     nodeModules: nodeModules.folders
       .filter((folder) => nodeModules.selectedPaths.has(folder.path))
       .map(toReclaimable),
@@ -182,6 +195,8 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     selectedCaches,
   ]);
 
+  const summary = { ...baseSummary, totalCount: baseSummary.totalCount + selectedTools.length };
+
   // Everything that could be removed right now, split by category; each byte counted once.
   const totals = useMemo(() => categoryTotals({
     nodeModules: nodeModules.folders.map(toReclaimable),
@@ -203,7 +218,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
   // A category's list is known once its own scan has returned for the chosen folder.
   const folderScanDone = scanPath !== null && !isSelectingDirectory && !isScanningFolders;
   const worktreeScanDone = scanPath !== null && !isSelectingDirectory && !isScanningWorktrees;
-  const suggestions = useMemo(() => computeSuggestions({
+  const baseSuggestions = useMemo(() => computeSuggestions({
     buildArtifacts: folderScanDone ? buildArtifacts.targets : null,
     worktrees: worktreeScanDone ? mergedWorktrees.worktrees : null,
     blockedWorktreePaths: blockedWorktrees,
@@ -221,19 +236,25 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     worktreeScanDone,
   ]);
 
+  const recommendations = useMemo(() => toolSuggestions(tools.rows), [tools.rows]);
+  const suggestions = [...baseSuggestions.slice(0, 1), ...recommendations, ...baseSuggestions.slice(1)];
   const setWorktreePathsSelected = mergedWorktrees.setPathsSelected;
   /** A suggestion's "Select": adds only what still passes its rule, never while busy. */
-  const applySuggestion = useCallback((suggestion: Suggestion) => {
+  const applySuggestion = useCallback((suggestion: Suggestion, selected = true) => {
     if (isScanning || isDeleting || isScanningCaches) return;
     const { action } = suggestion;
+    if (action.type === 'tool') {
+      if (selectedToolIds.has(action.id) !== selected) toggleTool(action.id);
+      return;
+    }
     if (action.type !== 'select') return;
     const paths = guardSelection(action, {
       worktrees: mergedWorktrees.worktrees,
       caches: cacheTargets,
       blockedWorktreePaths: blockedWorktrees,
     });
-    if (action.category === 'worktrees') setWorktreePathsSelected(paths, true);
-    else setCachePathsSelected(paths, true);
+    if (action.category === 'worktrees') setWorktreePathsSelected(paths, selected);
+    else setCachePathsSelected(paths, selected);
   }, [
     blockedWorktrees,
     cacheTargets,
@@ -242,7 +263,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     isScanningCaches,
     mergedWorktrees.worktrees,
     setCachePathsSelected,
-    setWorktreePathsSelected,
+    setWorktreePathsSelected, selectedToolIds, toggleTool,
   ]);
 
   const deselectAllNodeModules = nodeModules.deselectAll;
@@ -253,7 +274,8 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     deselectAllBuildArtifacts();
     deselectAllWorktrees();
     deselectAllCaches();
-  }, [deselectAllBuildArtifacts, deselectAllCaches, deselectAllNodeModules, deselectAllWorktrees]);
+    clearTools();
+  }, [clearTools, deselectAllBuildArtifacts, deselectAllCaches, deselectAllNodeModules, deselectAllWorktrees]);
 
   const selectedWorktreesNeedingConsent = useMemo(() => worktreesNeedingConsent(
     mergedWorktrees.worktrees.filter((worktree) => (
@@ -281,6 +303,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
       setScanPath(path);
       await stopGate.settled();
       setStopRequested(false);
+      scanTools(path);
       await runCleanupScans(path, scanNodeModules, scanMergedWorktrees);
       setListBuiltAt(Date.now());
       refreshTray();
@@ -289,7 +312,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     } finally {
       setIsSelectingDirectory(false);
     }
-  }, [isDeleting, isScanning, scanMergedWorktrees, scanNodeModules, stopGate]);
+  }, [isDeleting, isScanning, scanMergedWorktrees, scanNodeModules, scanTools, stopGate]);
 
   /** Scan the same folder again, without going through the picker. */
   const rescan = useCallback(async () => {
@@ -297,10 +320,11 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     setLastReport(null);
     await stopGate.settled();
     setStopRequested(false);
+    scanTools(scanPath);
     await runCleanupScans(scanPath, scanNodeModules, scanMergedWorktrees);
     setListBuiltAt(Date.now());
     refreshTray();
-  }, [isDeleting, isScanning, scanMergedWorktrees, scanNodeModules, scanPath, stopGate]);
+  }, [isDeleting, isScanning, scanMergedWorktrees, scanNodeModules, scanPath, scanTools, stopGate]);
 
   // The window list is a snapshot from the last scan; the menu bar recounts every fifteen
   // minutes. When both describe the same folder and disagree, the list is the one that aged.
@@ -316,7 +340,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     scanFailed: mergedWorktrees.scanFailed || mergedWorktrees.wasStopped,
   });
 
-  const deleteSelected = useCallback(async () => {
+  const deleteSelected = useCallback(async (clearUvPath: string | null) => {
     if (summary.totalCount === 0 || deletionInProgress.current || !canDelete) return;
 
     const nodeModulePaths = nodeModules.folders
@@ -336,51 +360,86 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     };
 
     deletionInProgress.current = true;
-    setIsCoordinatingDeletion(true);
+    const toolLabels = selectedTools.map(item => item.label + (item.path ? ' · ' + item.path : ''));
+    const tracker = createRemovalProgress({
+      tools: toolLabels,
+      node: nodeModulePaths,
+      build: buildArtifactPaths,
+      worktrees: selectedWorktrees.map((worktree) => worktree.path),
+      caches: selectedCaches.map((target) => target.path),
+    });
+    setRemovalProgress(tracker);
     setLastReport(null);
 
     try {
-      const report = await runUnifiedCleanup(
-        async () => {
-          let deletion: NodeModulesDeletion = { results: [], deletedFolders: [] };
-          let artifactDeletion: BuildArtifactDeletion = { results: [], deletedArtifacts: [] };
-          let worktreeResults: WorktreeDeleteResult[] = [];
-          await runCleanupDeletion(
-            // Folders inside a selected worktree go first, so its size can be adjusted.
-            () => Promise.all([
-              deleteNodeModules(nodeModulePaths),
-              deleteBuildArtifacts(buildArtifactPaths),
-            ]),
-            ([nodeModulesResult, artifactResult]) => {
-              deletion = nodeModulesResult;
-              artifactDeletion = artifactResult;
-            },
-            () => deleteMergedWorktrees(
-              selectedWorktrees,
-              [...deletion.deletedFolders, ...artifactDeletion.deletedArtifacts],
-            ),
-            (results) => {
-              worktreeResults = results;
-              const removedWorktreePaths = results
-                .filter((result) => result.success)
-                .map((result) => result.path);
-              reconcileNodeModules(deletion.deletedFolders, removedWorktreePaths);
-              reconcileBuildArtifacts(removedWorktreePaths);
-            },
-          );
-          return {
-            nodeModules: countOutcome(requested.nodeModules, deletion.results),
-            buildArtifacts: countOutcome(requested.buildArtifacts, artifactDeletion.results),
-            worktrees: countOutcome(requested.worktrees, worktreeResults),
-          };
-        },
-        async () => countOutcome(requested.caches, await cleanCaches()),
-        requested,
-      );
-      setLastReport(formatCleanupReport(report, formatSize));
+      const messages: string[] = [];
+      if (baseSummary.totalCount > 0) {
+        const report = await runUnifiedCleanup(
+          async () => {
+            let deletion: NodeModulesDeletion = { results: [], deletedFolders: [] };
+            let artifactDeletion: BuildArtifactDeletion = { results: [], deletedArtifacts: [] };
+            let worktreeResults: WorktreeDeleteResult[] = [];
+            await runCleanupDeletion(
+              // Folders inside a selected worktree go first, so its size can be adjusted.
+              () => Promise.all([
+                deleteNodeModules(nodeModulePaths, tracker),
+                deleteBuildArtifacts(buildArtifactPaths, tracker),
+              ]),
+              ([nodeModulesResult, artifactResult]) => {
+                deletion = nodeModulesResult;
+                artifactDeletion = artifactResult;
+              },
+              () => deleteMergedWorktrees(
+                selectedWorktrees,
+                [...deletion.deletedFolders, ...artifactDeletion.deletedArtifacts],
+                tracker,
+              ),
+              (results) => {
+                worktreeResults = results;
+                const removedWorktreePaths = results
+                  .filter((result) => result.success)
+                  .map((result) => result.path);
+                reconcileNodeModules(deletion.deletedFolders, removedWorktreePaths);
+                reconcileBuildArtifacts(removedWorktreePaths);
+              },
+            );
+            return {
+              nodeModules: countOutcome(requested.nodeModules, deletion.results),
+              buildArtifacts: countOutcome(requested.buildArtifacts, artifactDeletion.results),
+              worktrees: countOutcome(requested.worktrees, worktreeResults),
+            };
+          },
+          async () => countOutcome(requested.caches, await cleanCaches(tracker, clearUvPath)),
+          requested,
+        );
+        messages.push(...formatCleanupReport(report, formatSize));
+      }
+      const failures: string[] = [];
+      let completed = 0;
+      // Tools can share locks and downloads. Run one command at a time,
+      // with the same backend identity and protection checks as the preview.
+      for (const [index, item] of selectedTools.entries()) {
+        const path = toolLabels[index];
+        tracker.update('tools', { path, stage: 'removing' });
+        try {
+          await invoke('tool_action', { group: item.group, id: item.id, project: scanPath, preview: false });
+          tracker.update('tools', { path, stage: 'succeeded' });
+          completed++;
+        } catch (error) {
+          tracker.update('tools', { path, stage: 'failed' });
+          failures.push(`${item.label}: ${error}`);
+        }
+      }
+      if (selectedTools.length) {
+        clearTools();
+        for (const group of new Set(selectedTools.map(item => item.group))) refreshTools(group);
+        messages.push(`Developer tools · ${completed} completed · ${failures.length} failed`);
+      }
+      setToolErrors(failures);
+      setLastReport(messages);
     } finally {
       deletionInProgress.current = false;
-      setIsCoordinatingDeletion(false);
+      setRemovalProgress(null);
       setListBuiltAt(Date.now());
       setFoldersListedAt(Date.now());
       // The menu bar counts are now stale by definition.
@@ -400,11 +459,12 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     reconcileBuildArtifacts,
     buildArtifacts.selectedPaths,
     buildArtifacts.targets,
-    selectedCaches.length,
-    summary.totalCount,
+    selectedCaches,
+    summary.totalCount, baseSummary.totalCount, selectedTools, scanPath, clearTools, refreshTools,
   ]);
 
   const clearError = useCallback(() => {
+    setToolErrors([]);
     setPickerError(null);
     clearNodeModulesError();
     clearBuildArtifactsError();
@@ -413,10 +473,11 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
   }, [clearCachesError, clearMergedWorktreesError, clearNodeModulesError, clearBuildArtifactsError]);
 
   // Every source is shown: one category's failure must not hide another's.
-  const errors = [pickerError, nodeModules.error, buildArtifacts.error, mergedWorktrees.error, cachesError]
+  const errors = [...toolErrors, pickerError, nodeModules.error, buildArtifacts.error, mergedWorktrees.error, cachesError]
     .filter((message): message is string => Boolean(message));
 
   return {
+    tools, conflict,
     nodeModules,
     buildArtifacts,
     mergedWorktrees,
@@ -426,6 +487,9 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     isScanningWorktrees,
     isScanningCaches,
     isDeleting,
+    removalProgress,
+    quick,
+    setQuick,
     canDelete,
     summary,
     totals,

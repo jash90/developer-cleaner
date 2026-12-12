@@ -20,6 +20,7 @@ export interface HeroScan {
 }
 
 interface HeroProps {
+  toolCount: number;
   /** Reclaimable bytes per category, each byte counted once, or why there is no figure yet. */
   parts: Record<CategoryId, HeroPart>;
   total: number;
@@ -90,7 +91,7 @@ function ScanProgress({ scan, scanLabel }: { scan: HeroScan; scanLabel: string |
   );
 }
 
-export function Hero({ parts, total, totalIsEstimate, disk, cachesOnVolume, scanLabel, scan }: HeroProps) {
+export function Hero({ toolCount, parts, total, totalIsEstimate, disk, cachesOnVolume, scanLabel, scan }: HeroProps) {
   // The forecast and the bar are about one volume; the total at the left stays global.
   const onVolume = reclaimableOnVolume(total, bytesOf(parts.caches), cachesOnVolume);
   const volumeParts = cachesOnVolume ? parts : { ...parts, caches: 0 };
@@ -121,7 +122,7 @@ export function Hero({ parts, total, totalIsEstimate, disk, cachesOnVolume, scan
                 {formatSize(disk.available_bytes)} free
                 {!scan && onVolume > 0 && (
                   <span title={cachesOnVolume ? undefined : 'Developer caches are on another volume, so they are not counted here.'}>
-                    {' → '}<b className="text-slate-800">{formatSize(freeAfter)}</b> if everything here is removed
+                    {' → '}<b className="text-slate-800">{formatSize(freeAfter)}</b> before tool actions
                   </span>
                 )}
               </span>
@@ -149,7 +150,7 @@ export function Hero({ parts, total, totalIsEstimate, disk, cachesOnVolume, scan
                 <span className="w-2 h-2 rounded-sm" style={{ background: CATEGORIES[id].color }} aria-hidden="true" />
                 {CATEGORIES[id].label}
                 <b className="tabular-nums">
-                  {parts[id] === 'scanning' ? '…' : parts[id] === 'unscanned' ? '—' : formatSize(bytesOf(parts[id]))}
+                  {parts[id] === 'scanning' ? '…' : id === 'tools' ? toolCount + (toolCount === 1 ? ' action' : ' actions') : parts[id] === 'unscanned' ? '—' : formatSize(bytesOf(parts[id]))}
                 </b>
               </span>
             ))}

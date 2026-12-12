@@ -25,12 +25,12 @@ export function SuggestionList({
     <section aria-label="Suggestions" className="bg-white rounded-xl border border-slate-200 flex flex-col min-h-0 h-full">
       <div className="px-4 pt-3 pb-2 flex items-baseline justify-between">
         <h2 className="font-semibold text-[14px]">Suggestions</h2>
-        <span className="text-[11.5px] text-slate-500">Safest first</span>
+        <span className="text-[11.5px] text-slate-500">Review before removal</span>
       </div>
       <ul className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
         {suggestions.map((suggestion) => {
           const { action } = suggestion;
-          const applied = action.type === 'select' && isApplied(suggestion);
+          const applied = action.type !== 'review' && isApplied(suggestion);
           return (
             <li key={suggestion.id} className="px-4 py-2.5 flex items-start gap-3">
               <span
@@ -46,8 +46,9 @@ export function SuggestionList({
                 <div className="tabular-nums font-semibold whitespace-nowrap">
                   {suggestion.isEstimate && <span className="text-[10.5px] font-normal text-slate-500">at least </span>}
                   {formatSize(suggestion.size)}
+                  {suggestion.category === 'tools' && <span className="block text-xs font-normal text-slate-500">on disk</span>}
                 </div>
-                {action.type === 'select' ? (
+                {action.type !== 'review' ? (
                   <button
                     type="button"
                     onClick={() => onSelect(suggestion)}

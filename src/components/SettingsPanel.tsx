@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Settings, TickDiagnostics } from '../types';
+import { version } from '../../package.json';
 import { shortenHome } from '../utils/categories';
 
 interface SettingsPanelProps {
+  consoleMode: boolean;
+  onInterface: (enabled: boolean) => void;
   isOpen: boolean;
   settings: Settings;
   dockToggleAvailable: boolean;
@@ -77,6 +80,7 @@ function BackgroundRefresh() {
 }
 
 export function SettingsPanel({
+  consoleMode, onInterface,
   isOpen,
   settings,
   dockToggleAvailable,
@@ -98,11 +102,25 @@ export function SettingsPanel({
         onClick={onClose}
       />
 
-      <div className="relative bg-white rounded-xl shadow-2xl max-w-lg w-full mx-4 p-6">
+      <div role="dialog" aria-label="Settings" aria-modal="true" className="relative bg-white rounded-xl shadow-2xl max-w-lg max-h-[92vh] overflow-y-auto w-full mx-4 p-6">
         <h3 className="text-lg font-semibold text-gray-900">Settings</h3>
         <p className="text-sm text-gray-500 mt-1">
           The app keeps running in the menu bar after you close this window.
         </p>
+
+        <section className="mt-5 flex items-center justify-between gap-4">
+          <h4 className="font-medium text-gray-900">Theme</h4>
+          <div role="group" aria-label="Theme" className="interface-switch">
+            <button type="button" aria-label="Classic" title="Classic" aria-pressed={!consoleMode} onClick={() => onInterface(false)}>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="4" /><path d="M10 1v2m0 14v2M1 10h2m14 0h2M4 4l1 1m10 10 1 1M4 16l1-1M15 5l1-1" /></svg>
+              <span>Classic</span>
+            </button>
+            <button type="button" aria-label="Console" title="Console" aria-pressed={consoleMode} onClick={() => onInterface(true)}>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 12A8 8 0 0 1 8 3a7.5 7.5 0 1 0 9 9Z" /></svg>
+              <span>Console</span>
+            </button>
+          </div>
+        </section>
 
         {error && (
           <p className="mt-4 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
@@ -179,11 +197,12 @@ export function SettingsPanel({
 
         <BackgroundRefresh />
 
-        <div className="mt-6 flex justify-end">
+        <div className="mt-6 flex items-center justify-between">
+          <span className="text-xs text-gray-500">Developer Cleaner v{version}</span>
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2.5 rounded-lg bg-gray-900 text-white font-medium hover:bg-gray-800 transition-colors"
+            className="px-4 py-2.5 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700"
           >
             Done
           </button>

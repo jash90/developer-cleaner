@@ -122,9 +122,21 @@ jobs:
             ## Developer Cleaner
 
             Desktop application for reclaiming disk space from `node_modules` folders, build
-            folders, merged Git worktrees, and shared developer caches.
+            folders, merged Git worktrees, developer caches and tool installations.
 
-            ### A new overview-first window
+            ### What's new in 1.10.0
+            - Switch between Classic and Console under **Settings → Theme**. Console includes
+              keyboard navigation, recommendation filters and details about cleanup effects.
+            - Quick and Full scans include Developer tools. Select individual actions from
+              recommendations or the category list and review them alongside other selections.
+              Tool sizes show disk usage. Actual savings depend on the command and shared files.
+            - Watch results arrive during scanning. Quick scans reuse recent measurements when
+              filesystem monitoring is available. Full scans recalculate folder sizes.
+            - Git checks for linked worktrees before fetching. Retry failed fetches from the window.
+            - Follow removal progress per item and choose between pruning and clearing the uv cache.
+              A busy uv cache stays protected.
+
+            ### Overview-first window (1.9.0)
             - The overview shows how much space you can reclaim and a disk bar with free space
               now and estimated free space after removal
             - **Safest first** suggestions let you select low-risk items from a single category

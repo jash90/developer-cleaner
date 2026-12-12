@@ -1,6 +1,8 @@
+import { invokeRemoval } from './invokeRemoval';
+import type { RemovalProgress } from '../utils/removalProgress';
 import { useState, useCallback, useMemo } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import type { NodeModulesFolder, ScanResult, DeleteResult, SortConfig } from '../types';
+import { Channel, invoke } from '@tauri-apps/api/core';
+import type { BuildArtifact, NodeModulesFolder, ScanResult, DeleteResult, SortConfig } from '../types';
 import {
   describeFailures,
   nodeModulesFailures,
@@ -50,7 +52,8 @@ export function useNodeModules() {
   }, [folders, sortConfig]);
 
   /** Resolves to the full result, which also carries the build folders the same walk found. */
-  const scan = useCallback(async (path: string): Promise<ScanResult | null> => {
+  const [hits, setHits] = useState(0);
+  const scan = useCallback(async (path: string, quick: boolean, onBuild: (items: BuildArtifact[]) => void): Promise<ScanResult | null> => {
     if (isScanning || isDeleting) return null;
 
     setIsScanning(true);
@@ -60,15 +63,38 @@ export function useNodeModules() {
     setSelectedPaths(new Set());
     setScanPath(path);
 
+    const partial: NodeModulesFolder[] = [];
+    const builds: BuildArtifact[] = [];
+    let reused = 0;
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setHits(0);
+    const progress = new Channel<{ folder: NodeModulesFolder | null; build: BuildArtifact | null; cached: boolean }>((row) => {
+      if (closed) return;
+      if (row.folder) partial.push(row.folder);
+      if (row.build) builds.push(row.build);
+      if (row.cached) reused++;
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        setFolders([...partial]);
+        onBuild([...builds]);
+        setHits(reused);
+      }, 120);
+    });
     try {
-      const result = await invoke<ScanResult>('scan_for_node_modules', { path });
+      const result = await invoke<ScanResult>('scan_for_node_modules', { path, quick, progress });
+      setHits(reused);
       setFolders(result.folders);
       return result;
     } catch (err) {
+      setFolders([]);
+      onBuild([]);
       if (isScanStopped(err)) setWasStopped(true);
       else setError(`Scan failed: ${err}`);
       return null;
     } finally {
+      closed = true;
+      clearTimeout(timer);
       setIsScanning(false);
     }
   }, [isDeleting, isScanning]);
@@ -106,6 +132,7 @@ export function useNodeModules() {
 
   const deleteSelected = useCallback(async (
     paths: string[],
+    tracker: RemovalProgress,
   ): Promise<NodeModulesDeletion> => {
     if (paths.length === 0 || isDeleting || isScanning) return { results: [], deletedFolders: [] };
 
@@ -115,7 +142,9 @@ export function useNodeModules() {
     try {
       const selectedPathSet = new Set(paths);
       const deletionTargets = folders.filter((folder) => selectedPathSet.has(folder.path));
-      const results = await invoke<DeleteResult[]>('delete_folders', { paths });
+      const results = await invokeRemoval<DeleteResult>(
+        'delete_folders', { paths }, 'node', tracker,
+      );
 
       const successfullyDeleted = new Set(
         results.filter((result) => result.success).map((result) => result.path),
@@ -170,6 +199,7 @@ export function useNodeModules() {
 
   return {
     folders: sortedFolders,
+    hits,
     selectedPaths,
     isScanning,
     wasStopped,

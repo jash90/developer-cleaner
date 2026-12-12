@@ -1,3 +1,4 @@
+import { ToolsPage } from './components/drilldown/ToolsPage';
 import { useCallback, useState } from 'react';
 import { useCleanup } from './hooks/useCleanup';
 import { useDevCaches } from './hooks/useDevCaches';
@@ -18,13 +19,25 @@ import type { View } from './components/view';
 import { CATEGORIES, shortenHome } from './utils/categories';
 
 const PAGE_TITLES: Record<Exclude<View['page'], 'overview'>, string> = {
+  tools: CATEGORIES.tools.label,
   node: CATEGORIES.node.label,
   build: CATEGORIES.build.label,
   worktrees: CATEGORIES.worktrees.label,
   caches: CATEGORIES.caches.label,
 };
 
+const interfaceKey = 'developer-cleaner:interface';
+
 function App() {
+  const [consoleMode, setConsoleMode] = useState(() => {
+    try { return localStorage.getItem(interfaceKey) === 'console'; }
+    catch { return false; }
+  });
+  const switchInterface = (enabled: boolean) => {
+    setConsoleMode(enabled);
+    try { localStorage.setItem(interfaceKey, enabled ? 'console' : 'classic'); }
+    catch { /* The in-memory choice still works with storage disabled. */ }
+  };
   const caches = useDevCaches();
   const cleanup = useCleanup(caches);
   const settings = useSettings();
@@ -51,15 +64,15 @@ function App() {
   const projectSelectionDisabled = isDeleting || isScanning;
 
   const closeReview = useCallback(() => setReviewOpen(false), []);
-  const confirmRemoval = () => {
+  const confirmRemoval = (clearUvPath: string | null) => {
     setReviewOpen(false);
-    void cleanup.deleteSelected();
+    void cleanup.deleteSelected(clearUvPath);
   };
 
   const timing = cleanup.folderScanTiming;
   // The folder walk is the long one, so its last duration is the estimate; once it is done,
   // a worktree scan still running shows elapsed time only.
-  const heroScan: HeroScan | null = !timing || !(isScanningFolders || isScanningWorktrees)
+  const heroScan: HeroScan | null = !timing || !(isScanningFolders || isScanningWorktrees || cleanup.tools.scanningProject)
     ? null
     : isScanningFolders
       ? {
@@ -70,7 +83,7 @@ function App() {
         isStopping: cleanup.isStopping,
       }
       : {
-        subject: 'merged worktrees',
+        subject: isScanningWorktrees ? 'merged worktrees' : 'developer tools',
         startedAt: timing.startedAt,
         expectedMs: null,
         onStop: cleanup.stopScan,
@@ -78,6 +91,7 @@ function App() {
       };
 
   const selection = {
+    tools: cleanup.tools.selected,
     nodeModules: nodeModules.folders.filter((folder) => nodeModules.selectedPaths.has(folder.path)),
     buildArtifacts: buildArtifacts.targets.filter((target) => buildArtifacts.selectedPaths.has(target.path)),
     worktrees: mergedWorktrees.worktrees.filter((worktree) => mergedWorktrees.selectedPaths.has(worktree.path)),
@@ -89,6 +103,7 @@ function App() {
       case 'overview':
         return (
           <Overview
+            consoleMode={consoleMode}
             cleanup={cleanup}
             caches={caches}
             disk={disk}
@@ -99,6 +114,8 @@ function App() {
             onChooseFolder={() => void cleanup.scan()}
           />
         );
+      case 'tools':
+        return <ToolsPage tools={cleanup.tools} disabled={projectSelectionDisabled} />;
       case 'node':
         return (
           <NodeModulesPage
@@ -145,8 +162,10 @@ function App() {
   })();
 
   return (
-    <div className="h-screen flex flex-col bg-slate-50 text-slate-900 text-[13px] overflow-hidden">
+    <div data-interface={consoleMode ? 'console' : 'classic'} className="h-screen flex flex-col bg-slate-50 text-slate-900 text-[13px] overflow-hidden">
       <Toolbar
+        quick={cleanup.quick}
+        onQuick={cleanup.setQuick}
         pageTitle={view.page === 'overview' ? null : PAGE_TITLES[view.page]}
         onBack={() => setView({ page: 'overview' })}
         scanPath={scanPath}
@@ -159,7 +178,21 @@ function App() {
         onChooseFolder={() => void cleanup.scan()}
         onOpenSettings={() => setShowSettings(true)}
       />
+      {isScanning && (
+        <div role="status" className="flex-none px-4 py-1.5 bg-blue-50 text-blue-900 text-xs tabular-nums">
+          {nodeModules.folders.length + buildArtifacts.targets.length} folders measured · {nodeModules.hits} reused
+          {cleanup.tools.scanningProject && <span> · Tools {cleanup.tools.pending} groups remaining</span>}
+          {mergedWorktrees.gitProgress && <span> · Git {mergedWorktrees.gitProgress.checked}/{mergedWorktrees.gitProgress.total} · {mergedWorktrees.gitProgress.fetches} fetches · {mergedWorktrees.gitProgress.hits} cached comparisons</span>}
+          {cleanup.quick && shortenHome(scanPath ?? '') === '~' && ' · Quick Git scan skips Library, apps and media'}
+        </div>
+      )}
+      {scanPath && !isScanning && !isDeleting && mergedWorktrees.warnings.some(w => w.includes('could not fetch')) && (
+        <button className="text-left px-6 py-1 bg-amber-50 text-amber-900 underline"
+          onClick={() => void mergedWorktrees.scan(scanPath, cleanup.quick, true)}>Retry failed Git fetches</button>
+      )}
       <Banners
+        repositoryWarnings={mergedWorktrees.warnings}
+        onDismissWarnings={mergedWorktrees.clearWarnings}
         report={cleanup.lastReport}
         errors={cleanup.errors}
         onDismissReport={cleanup.clearReport}
@@ -182,12 +215,12 @@ function App() {
       )}
       <div className="flex-1 min-h-0 flex flex-col">{page}</div>
       <SelectionBar
+        toolCount={selection.tools.length}
         count={summary.totalCount}
         size={summary.totalSize}
         sizeIsEstimate={summary.hasEstimate}
         dirtyCount={selectedWorktreesNeedingConsent.length}
-        isDeleting={isDeleting}
-        canReview={!isDeleting}
+        progress={cleanup.removalProgress}
         onClear={cleanup.clearSelection}
         onReview={() => setReviewOpen(true)}
       />
@@ -195,12 +228,15 @@ function App() {
       <ReviewDrawer
         isOpen={reviewOpen}
         selection={selection}
+        project={scanPath}
+        conflict={cleanup.conflict}
         totalCount={summary.totalCount}
         totalSize={summary.totalSize}
         sizeIsEstimate={summary.hasEstimate}
         needingConsent={selectedWorktreesNeedingConsent}
         canDelete={canDelete}
         onToggle={{
+          tool: cleanup.tools.toggle,
           node: nodeModules.toggleSelection,
           build: buildArtifacts.toggleSelection,
           worktree: mergedWorktrees.toggleSelection,
@@ -211,6 +247,8 @@ function App() {
       />
 
       <SettingsPanel
+        consoleMode={consoleMode}
+        onInterface={switchInterface}
         isOpen={showSettings}
         settings={settings.settings}
         dockToggleAvailable={settings.dockToggleAvailable}

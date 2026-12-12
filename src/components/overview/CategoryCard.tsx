@@ -12,6 +12,7 @@ export interface CardRow {
   /** Shown instead of the size's plain number, e.g. for a prune whose saving is unknown. */
   sizeTitle?: string;
   sizeMuted?: boolean;
+  unknownSize?: boolean;
   /** Red only for uncommitted work; a lock or a refused removal is amber. */
   flag?: 'uncommitted' | 'locked' | 'blocked' | null;
   selected: boolean;
@@ -28,7 +29,7 @@ interface CategoryCardProps {
   label: string;
   color: string;
   count: number;
-  total: number;
+  total: number | null;
   totalIsEstimate?: boolean;
   flags?: ReactNode;
   selectedCount: number;
@@ -82,7 +83,8 @@ export function CategoryCard({
 }: CategoryCardProps) {
   const { listRef, rowsShown } = useFittingRows(maxRows);
   const ready = state.kind === 'ready';
-  const shown = ready ? rows.slice(0, rowsShown) : [];
+  const preview = state.kind === 'scanning' && rows.length > 0;
+  const shown = ready || preview ? rows.slice(0, rowsShown) : [];
   const max = shown.reduce((largest, row) => Math.max(largest, row.size), 0);
 
   return (
@@ -104,7 +106,7 @@ export function CategoryCard({
             {ready ? (
               <>
                 {totalIsEstimate && <span className="text-[11px] font-normal text-slate-500">at least </span>}
-                {formatSize(total)}
+                {total === null ? <span className="text-xs text-slate-500">On disk</span> : formatSize(total)}
               </>
             ) : state.kind === 'scanning' ? '…' : <span className="text-slate-300">—</span>}
           </div>
@@ -115,12 +117,12 @@ export function CategoryCard({
       </div>
 
       <div ref={listRef} className="flex-1 min-h-0 overflow-hidden px-4">
-        {state.kind === 'scanning' && (
+        {state.kind === 'scanning' && !preview && (
           <div className="h-full flex flex-col justify-center gap-2" aria-busy="true">
             {[90, 80, 70, 60, 50].slice(0, Math.max(1, rowsShown)).map((width) => (
               <div key={width} className="h-2.5 rounded bg-slate-100 animate-pulse" style={{ width: `${width}%` }} />
             ))}
-            <p className="text-[11.5px] text-slate-400 mt-1">Scanning… results appear when this scan finishes.</p>
+            <p className="text-[11.5px] text-slate-400 mt-1">Scanning…</p>
           </div>
         )}
         {(state.kind === 'waiting' || state.kind === 'failed') && (
@@ -134,7 +136,7 @@ export function CategoryCard({
         {ready && rows.length === 0 && (
           <div className="h-full flex items-center text-[12px] text-slate-500">{emptyMessage}</div>
         )}
-        {ready && shown.length > 0 && (
+        {(ready || preview) && shown.length > 0 && (
           <ul>
             {shown.map((row) => (
               <li
@@ -145,7 +147,7 @@ export function CategoryCard({
                 <Checkbox
                   label={`Select ${row.name}`}
                   checked={row.selected}
-                  disabled={row.disabled || selectionDisabled}
+                  disabled={preview || row.disabled || selectionDisabled}
                   onChange={() => onToggle(row.key)}
                 />
                 <span className="truncate font-medium min-w-0">{row.name}</span>
@@ -161,7 +163,7 @@ export function CategoryCard({
                   className={`w-[66px] shrink-0 text-right whitespace-nowrap tabular-nums ${row.sizeMuted ? 'text-slate-400' : ''}`}
                   title={row.sizeTitle}
                 >
-                  {formatSize(row.size)}
+                  {row.unknownSize ? '—' : formatSize(row.size)}
                 </span>
               </li>
             ))}

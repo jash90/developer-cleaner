@@ -19,6 +19,7 @@ use walkdir::WalkDir;
 
 use crate::commands::{delete_checked, rejected, DeleteResult};
 use crate::git_worktrees::git_command;
+use crate::removal_progress::Progress;
 
 /// First line of every `CACHEDIR.TAG` (<https://bford.info/cachedir/>). Cargo writes it into
 /// each target directory it creates.
@@ -255,7 +256,7 @@ fn has_cachedir_tag(target: &Path) -> bool {
 
 /// Under `tauri dev` this app runs out of its own `src-tauri/target`, which sits inside the
 /// projects folder a developer is most likely to scan.
-fn holds_running_executable(dir: &Path) -> bool {
+pub(crate) fn holds_running_executable(dir: &Path) -> bool {
     let (Ok(exe), Ok(dir)) = (
         std::env::current_exe().and_then(fs::canonicalize),
         fs::canonicalize(dir),
@@ -282,7 +283,7 @@ fn contains_repository(path: &Path) -> bool {
 
 /// Whether Git tracks any file inside `path`. Outside a repository nothing is tracked; any other
 /// failure to ask is an error, so the caller fails closed.
-fn tracked_by_git(path: &Path) -> Result<bool, String> {
+pub(crate) fn tracked_by_git(path: &Path) -> Result<bool, String> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err("no parent folder".to_string());
     };
@@ -321,10 +322,12 @@ pub(crate) fn is_offered(path: &Path) -> bool {
 }
 
 #[tauri::command]
-pub async fn delete_build_artifacts(paths: Vec<String>) -> Vec<DeleteResult> {
+pub async fn delete_build_artifacts(paths: Vec<String>, progress: Progress) -> Vec<DeleteResult> {
     let requested = paths.clone();
-    match tauri::async_runtime::spawn_blocking(move || delete_checked(paths, artifact_rejection))
-        .await
+    match tauri::async_runtime::spawn_blocking(move || {
+        delete_checked(paths, artifact_rejection, &progress)
+    })
+    .await
     {
         Ok(results) => results,
         Err(error) => requested
@@ -429,9 +432,13 @@ mod tests {
     }
 
     fn delete_one(path: &Path) -> crate::commands::DeleteResult {
-        delete_checked(vec![path.to_string_lossy().to_string()], artifact_rejection)
-            .pop()
-            .expect("one path in, one result out")
+        delete_checked(
+            vec![path.to_string_lossy().to_string()],
+            artifact_rejection,
+            &crate::removal_progress::silent(),
+        )
+        .pop()
+        .expect("one path in, one result out")
     }
 
     #[test]
@@ -636,7 +643,11 @@ mod tests {
 
         assert!(!delete_one(&build).success);
         assert!(build.exists());
-        let relative = delete_checked(vec!["target".to_string()], artifact_rejection);
+        let relative = delete_checked(
+            vec!["target".to_string()],
+            artifact_rejection,
+            &crate::removal_progress::silent(),
+        );
         assert!(!relative[0].success);
     }
 

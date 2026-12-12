@@ -10,6 +10,7 @@ import { Chip } from '../ui';
 import type { View } from '../view';
 import { CategoryCard, type CardState } from './CategoryCard';
 import { Hero, type HeroPart, type HeroScan } from './Hero';
+import { ConsoleOverview } from './ConsoleOverview';
 import { SuggestionList } from './SuggestionList';
 import {
   buildArtifactRows,
@@ -23,6 +24,7 @@ type Cleanup = ReturnType<typeof useCleanup>;
 type Caches = ReturnType<typeof useDevCaches>;
 
 interface OverviewProps {
+  consoleMode: boolean;
   cleanup: Cleanup;
   caches: Caches;
   disk: DiskSpace | null;
@@ -40,6 +42,7 @@ const WIDE_WINDOW = 1600;
 const sumOf = <T,>(items: T[], size: (item: T) => number) => items.reduce((total, item) => total + size(item), 0);
 
 export function Overview({
+  consoleMode,
   cleanup,
   caches,
   disk,
@@ -61,7 +64,7 @@ export function Overview({
     isScanningWorktrees,
     isDeleting,
     totals,
-    suggestions,
+    suggestions, tools,
   } = cleanup;
   const blocked = mergedWorktrees.blockedReasons;
   const projectSelectionDisabled = isDeleting || isScanning;
@@ -124,6 +127,7 @@ export function Overview({
 
   const isApplied = (suggestion: Suggestion) => {
     const { action } = suggestion;
+    if (action.type === 'tool') return tools.selectedIds.has(action.id);
     if (action.type !== 'select' || action.paths.length === 0) return false;
     const selected = action.category === 'worktrees' ? mergedWorktrees.selectedPaths : caches.selectedIds;
     return action.paths.every((path) => selected.has(path));
@@ -144,6 +148,16 @@ export function Overview({
       ? 'More suggestions when the folder scan finishes.'
       : null;
 
+  if (consoleMode) {
+    return (
+      <ConsoleOverview
+        cleanup={cleanup} disk={disk} scan={scan} onNavigate={onNavigate}
+        isApplied={isApplied} onReview={review} footnote={footnote}
+        onChooseFolder={onChooseFolder}
+      />
+    );
+  }
+
   const columns = width >= WIDE_WINDOW
     ? 'grid-cols-[400px_1fr_1fr]'
     : width >= 1100 ? 'grid-cols-[340px_1fr_1fr]' : 'grid-cols-[250px_1fr_1fr]';
@@ -152,11 +166,13 @@ export function Overview({
     <>
       <Hero
         parts={{
+          tools: tools.pending ? 'scanning' : 'unscanned',
           build: part(folderState, totals.buildArtifacts),
           caches: part(cacheState, totals.caches),
           worktrees: part(worktreeState, totals.worktrees),
           node: part(folderState, totals.nodeModules),
         }}
+        toolCount={tools.actionable.length}
         total={totals.total}
         totalIsEstimate={cleanup.totalsAreEstimate}
         disk={disk}
@@ -165,7 +181,7 @@ export function Overview({
         scan={scan}
       />
       <div className={`flex-1 min-h-0 p-4 grid gap-4 grid-rows-2 ${columns}`}>
-        <div className="row-span-2 min-h-0">
+        <div className="min-h-0">
           <SuggestionList
             suggestions={suggestions}
             footnote={footnote}
@@ -210,6 +226,29 @@ export function Overview({
           onToggle={caches.toggleSelection}
           onReviewAll={() => onNavigate({ page: 'caches', filter: null })}
           selectionDisabled={isDeleting || caches.isScanning}
+        />
+        <CategoryCard
+          label={CATEGORIES.tools.label}
+          color={CATEGORIES.tools.color}
+          count={tools.rows.length}
+          total={null}
+          flags={<>
+            <Chip>{tools.actionable.length} available</Chip>
+            {tools.pending > 0 && <Chip>Scanning…</Chip>}
+            {tools.errors.length > 0 && <Chip tone="warn">{tools.errors.length} incomplete</Chip>}
+          </>}
+          selectedCount={tools.selected.length}
+          rows={tools.rows.map(item => ({
+            key: item.id, name: item.label, sub: item.action ? '' : 'Info only',
+            size: item.bytes ?? 0, sizeTitle: 'On disk. Savings vary.', unknownSize: item.bytes === null,
+            title: item.note, selected: tools.selectedIds.has(item.id), disabled: !item.action,
+          }))}
+          maxRows={maxRows}
+          state={{ kind: 'ready' }}
+          emptyMessage={tools.pending ? 'Scanning…' : 'No tools detected.'}
+          onToggle={tools.toggle}
+          onReviewAll={() => onNavigate({ page: 'tools' })}
+          selectionDisabled={projectSelectionDisabled}
         />
         <CategoryCard
           label={CATEGORIES.worktrees.label}

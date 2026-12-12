@@ -4,7 +4,7 @@ import { formatSize } from '../../utils/formatSize';
 interface PageHeaderProps {
   title: string;
   color: string;
-  total: number;
+  total: number | null;
   totalIsEstimate?: boolean;
   description: ReactNode;
   controls?: ReactNode;
@@ -29,7 +29,7 @@ export function PageHeader({
             <span className="w-2.5 h-2.5 rounded-sm" style={{ background: color }} aria-hidden="true" />
             {title}
             <span className="text-slate-400 font-normal tabular-nums">
-              {totalIsEstimate ? 'at least ' : ''}{formatSize(total)}
+              {total !== null && <>{totalIsEstimate ? 'at least ' : ''}{formatSize(total)}</>}
             </span>
           </h1>
           <p className="text-[12px] text-slate-500 max-w-3xl">{description}</p>

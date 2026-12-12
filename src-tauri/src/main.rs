@@ -7,8 +7,11 @@ mod dev_caches;
 mod disk_space;
 mod fs_size;
 mod git_worktrees;
+mod removal_progress;
 mod scan_cancel;
+mod scan_index;
 mod settings;
+mod tool_cleanup;
 mod tray;
 
 use build_artifacts::delete_build_artifacts;
@@ -51,6 +54,8 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            tool_cleanup::tool_inventory,
+            tool_cleanup::tool_action,
             scan_for_node_modules,
             scan_for_merged_worktrees,
             delete_folders,

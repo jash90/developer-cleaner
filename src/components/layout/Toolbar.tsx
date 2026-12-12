@@ -18,6 +18,8 @@ interface ToolbarProps {
   onRescan: () => void;
   onChooseFolder: () => void;
   onOpenSettings: () => void;
+  quick: boolean;
+  onQuick: (quick: boolean) => void;
 }
 
 export function Toolbar({
@@ -31,7 +33,7 @@ export function Toolbar({
   canChooseFolder,
   onRescan,
   onChooseFolder,
-  onOpenSettings,
+  onOpenSettings, quick, onQuick,
 }: ToolbarProps) {
   const now = useNow(listBuiltAt > 0, 30_000);
   const status = isScanning
@@ -41,7 +43,7 @@ export function Toolbar({
       : listBuiltAt > 0 ? `scanned ${formatRelativeTime(listBuiltAt, now)}` : null;
 
   return (
-    <header className="h-[52px] flex-none flex items-center gap-3 px-4 border-b border-slate-200 bg-white">
+    <header className="h-[52px] flex-none flex items-center gap-2 xl:gap-3 whitespace-nowrap px-4 border-b border-slate-200 bg-white">
       {pageTitle === null ? (
         <span className="font-semibold">Overview</span>
       ) : (
@@ -58,6 +60,12 @@ export function Toolbar({
         {status ? ` · ${status}` : ''}
       </span>
       <span className="flex-1" />
+      <select aria-label="Scan mode" title="Quick reuses recent sizes and skips system and media folders when looking for repositories in Home. Full refreshes sizes and expands Git discovery."
+        className="shrink-0 rounded-md border border-slate-200 h-7 px-2 bg-white"
+        value={quick ? 'quick' : 'full'} disabled={!canChooseFolder} onChange={(e) => onQuick(e.target.value === 'quick')}>
+        <option value="quick">Quick scan</option>
+        <option value="full">Full scan</option>
+      </select>
       {scanPath && (
         <button
           type="button"

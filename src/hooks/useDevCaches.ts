@@ -1,3 +1,5 @@
+import { invokeRemoval } from './invokeRemoval';
+import type { RemovalProgress } from '../utils/removalProgress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CacheCleanResult, CacheScanResult, CacheTarget } from '../types';
@@ -82,7 +84,7 @@ export function useDevCaches() {
   }, [keyOf, targets]);
 
   /** The cache step of the unified cleanup; returns what the backend reported per target. */
-  const cleanSelected = useCallback(async (): Promise<CacheCleanResult[]> => {
+  const cleanSelected = useCallback(async (tracker: RemovalProgress, clearUvPath: string | null): Promise<CacheCleanResult[]> => {
     if (isCleaning || isScanning || selectedIds.size === 0) return [];
 
     const selected = targets.filter((target) => selectedIds.has(keyOf(target)));
@@ -91,22 +93,32 @@ export function useDevCaches() {
     setError(null);
 
     try {
-      const results = await invoke<CacheCleanResult[]>('clean_dev_caches', {
+      const results = await invokeRemoval<CacheCleanResult>('clean_dev_caches', {
         targets: selected.map((target) => ({
           id: target.id,
           path: target.path,
-          cleanup: target.cleanup,
+          cleanup: target.id === 'uv-cache' && target.path === clearUvPath
+            ? { type: 'external_command', program: 'uv', args: ['cache', 'clean'], display: 'uv cache clean' }
+            : target.cleanup,
         })),
-      });
+      }, 'caches', tracker);
 
       setLastCleanup(results);
 
       // Only entries that vanished or were emptied leave the list; a pruned directory is still
       // there, so its row stays, marked as pruned (its size is from before the prune).
       const { remaining, prunedPaths: pruned } = applyCacheCleanResults(targets, results);
-      setTargets(remaining);
-      setPrunedPaths((current) => new Set([...current, ...pruned]));
-      setSelectedIds(new Set());
+      const cleared = results.find((result) => (
+        result.success && result.id === 'uv-cache' && result.path === clearUvPath
+      ));
+      setTargets(remaining.filter((target) => target.path !== cleared?.path));
+      setPrunedPaths((current) => {
+        const next = new Set([...current, ...pruned]);
+        if (cleared) next.delete(cleared.path);
+        return next;
+      });
+      // Keep unsuccessful targets available for retry. Full clean needs fresh consent.
+      setSelectedIds(new Set(results.filter((result) => !result.success).map((result) => result.path)));
 
       setError(describeFailures('cache target', cacheFailures(results)));
       return results;

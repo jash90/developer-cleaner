@@ -11,8 +11,8 @@ use crate::git_worktrees::{
 };
 use crate::settings::{Settings, SettingsStore};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -395,41 +395,41 @@ fn spawn_refresh_thread(app: AppHandle, receiver: Receiver<()>) {
         let mut cache = VerdictCache::default();
 
         loop {
-        // Clone the settings and drop the lock before the Git work: a tick can run for tens of
-        // seconds, and every settings command would queue behind a held lock.
-        let settings = app.state::<SettingsStore>().snapshot();
-        let started = Instant::now();
-        let spawns_before = git_spawn_count();
-        let stats = with_background_git(|| collect_stats(&settings, &mut cache));
-        let diagnostics = TickDiagnostics {
-            duration_ms: started.elapsed().as_millis() as u64,
-            git_spawns: git_spawn_count().saturating_sub(spawns_before),
-            cache_hits: cache.hits(),
-            cache_considered: cache.considered(),
-            removable_worktrees: stats.removable_worktrees,
-        };
-        eprintln!(
-            "tray tick: {:.1}s, {} git spawns, cache {}/{} hit",
-            diagnostics.duration_ms as f64 / 1000.0,
-            diagnostics.git_spawns,
-            diagnostics.cache_hits,
-            diagnostics.cache_considered,
-        );
-        if let Some(history) = app.try_state::<TickHistory>() {
-            history.record(diagnostics);
-        }
-        apply(&app, &stats);
-        // Nobody listening is fine: the window may be closed, or not built yet at launch.
-        let _ = app.emit(TRAY_STATS_EVENT, &stats);
-
-        match receiver.recv_timeout(REFRESH_INTERVAL) {
-            Ok(()) => {
-                // Several requests can pile up while a tick runs; they all mean the same thing.
-                while receiver.try_recv().is_ok() {}
+            // Clone the settings and drop the lock before the Git work: a tick can run for tens of
+            // seconds, and every settings command would queue behind a held lock.
+            let settings = app.state::<SettingsStore>().snapshot();
+            let started = Instant::now();
+            let spawns_before = git_spawn_count();
+            let stats = with_background_git(|| collect_stats(&settings, &mut cache));
+            let diagnostics = TickDiagnostics {
+                duration_ms: started.elapsed().as_millis() as u64,
+                git_spawns: git_spawn_count().saturating_sub(spawns_before),
+                cache_hits: cache.hits(),
+                cache_considered: cache.considered(),
+                removable_worktrees: stats.removable_worktrees,
+            };
+            eprintln!(
+                "tray tick: {:.1}s, {} git spawns, cache {}/{} hit",
+                diagnostics.duration_ms as f64 / 1000.0,
+                diagnostics.git_spawns,
+                diagnostics.cache_hits,
+                diagnostics.cache_considered,
+            );
+            if let Some(history) = app.try_state::<TickHistory>() {
+                history.record(diagnostics);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+            apply(&app, &stats);
+            // Nobody listening is fine: the window may be closed, or not built yet at launch.
+            let _ = app.emit(TRAY_STATS_EVENT, &stats);
+
+            match receiver.recv_timeout(REFRESH_INTERVAL) {
+                Ok(()) => {
+                    // Several requests can pile up while a tick runs; they all mean the same thing.
+                    while receiver.try_recv().is_ok() {}
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
 }

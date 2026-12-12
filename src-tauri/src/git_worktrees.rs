@@ -1,4 +1,5 @@
-use crate::commands::calculate_dir_size;
+use crate::fs_size::scan_until;
+use crate::removal_progress::{Progress, Stage};
 use crate::scan_cancel::{ScanToken, StopCheck, SCAN_STOPPED};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -966,8 +967,14 @@ fn looks_like_git_dir(candidate: PathBuf) -> Option<PathBuf> {
 /// timeout. Both matter because the scan fetches every discovered repository.
 /// A stop kills the fetch instead of waiting out its timeout.
 fn fetch_repository(repository: &Path, stop: StopCheck) -> Result<(), String> {
-    let mut child = git_command(repository)
-        .args(["fetch", "--all", "--quiet", "--no-tags"])
+    let mut command = git_command(repository);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .args(["fetch", "--all", "--quiet", "--no-tags", "--jobs=1"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
         .stdin(Stdio::null())
@@ -1003,11 +1010,19 @@ fn fetch_repository(repository: &Path, stop: StopCheck) -> Result<(), String> {
             }
             Ok(None) => {
                 if stop() {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(SCAN_STOPPED.to_string());
                 }
                 if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -1051,6 +1066,7 @@ type VerdictKey = (PathBuf, PathBuf);
 struct CachedVerdict {
     head: String,
     base_tips: Vec<String>,
+    base_names: Vec<String>,
     verdict: Verdict,
 }
 
@@ -1085,7 +1101,8 @@ impl VerdictCache {
         self.seen.insert(key.clone());
 
         let entry = self.entries.get(&key)?;
-        if entry.head == head && entry.base_tips == bases.tips {
+        if entry.head == head && entry.base_tips == bases.tips && entry.base_names == bases.branches
+        {
             self.hits += 1;
             return Some(entry.verdict.clone());
         }
@@ -1106,6 +1123,7 @@ impl VerdictCache {
             CachedVerdict {
                 head: head.to_string(),
                 base_tips: bases.tips.clone(),
+                base_names: bases.branches.clone(),
                 verdict,
             },
         );
@@ -1151,8 +1169,12 @@ fn collect_merged_worktrees(
 /// would be a guess dressed up as an answer.
 fn collect_with_bases(
     repository: &Path,
-    mut cache: Option<&mut VerdictCache>,
+    cache: Option<&mut VerdictCache>,
 ) -> Result<RepositoryScan, String> {
+    compare_records(repository, cache, list_records(repository)?)
+}
+
+fn list_records(repository: &Path) -> Result<Vec<WorktreeRecord>, String> {
     let output = git_command(repository)
         .args(["worktree", "list", "--porcelain", "-z"])
         .output()
@@ -1166,7 +1188,14 @@ fn collect_with_bases(
         ));
     }
 
-    let records = parse_worktree_porcelain(&output.stdout);
+    Ok(parse_worktree_porcelain(&output.stdout))
+}
+
+fn compare_records(
+    repository: &Path,
+    mut cache: Option<&mut VerdictCache>,
+    records: Vec<WorktreeRecord>,
+) -> Result<RepositoryScan, String> {
     let repository_path = records
         .first()
         .map(|record| record.path.clone())
@@ -1725,6 +1754,12 @@ fn remove_merged_worktree(repository: &Path, worktree: &Path) -> WorktreeDeleteR
 }
 
 fn is_skipped_directory(parent: &Path, name: &str) -> bool {
+    // CoreDevice exposes device files here. A directory read can block
+    // indefinitely, preventing even a cancelled home scan from returning.
+    #[cfg(target_os = "macos")]
+    if name == "DeviceFS" && parent.ends_with("Library/Developer/CoreDevice") {
+        return true;
+    }
     if name == "node_modules" {
         return true;
     }
@@ -1742,6 +1777,13 @@ fn discover_git_repositories(scan_path: &Path) -> Vec<PathBuf> {
 /// The discovery walk, checking `stop` between directories; a stopped walk's partial list is
 /// discarded by the caller.
 fn discover_git_repositories_until(scan_path: &Path, stop: StopCheck) -> Vec<PathBuf> {
+    discover_with_scope(scan_path, stop, false)
+}
+
+fn discover_with_scope(scan_path: &Path, stop: StopCheck, quick: bool) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let quick_home = quick && home.as_deref() == Some(scan_path);
+    let root_device = crate::commands::device_of(scan_path);
     let mut repositories = Vec::new();
     let mut pending = vec![scan_path.to_path_buf()];
 
@@ -1769,7 +1811,17 @@ fn discover_git_repositories_until(scan_path: &Path, stop: StopCheck) -> Vec<Pat
             let name = file_name.to_string_lossy();
             // Only children are ever checked, so the folder the user picked is walked whatever
             // its own name — scanning `~/.config` works.
-            if is_skipped_directory(&directory, &name) {
+            if is_skipped_directory(&directory, &name)
+                || (quick_home
+                    && directory == scan_path
+                    && matches!(
+                        name.as_ref(),
+                        "Library" | "Applications" | "Movies" | "Music" | "Pictures"
+                    ))
+                || (quick
+                    && (name.ends_with(".app")
+                        || crate::commands::device_of(&entry.path()) != root_device))
+            {
                 continue;
             }
             pending.push(entry.path());
@@ -1823,9 +1875,162 @@ fn scan_for_merged_worktrees_in(scan_path: &Path) -> Result<WorktreeScanResult, 
 /// The window's scan. `stop` is checked between repositories and before each fetch and size
 /// walk; a stopped scan returns [`SCAN_STOPPED`], never a partial list. Work already running
 /// (one `git` call, one fetch with its timeout) finishes first.
+#[cfg(test)]
 fn scan_for_merged_worktrees_until(
     scan_path: &Path,
     stop: StopCheck,
+) -> Result<WorktreeScanResult, String> {
+    scan_git(scan_path, stop, false, false, None)
+}
+
+#[derive(Serialize, Clone)]
+pub(crate) struct GitProgress {
+    checked: usize,
+    total: usize,
+    fetches: usize,
+    hits: u64,
+}
+
+// Reuse history comparisons only. Working tree changes and deletion guards
+// are always evaluated live. Never hold a shared mutex while invoking Git.
+type Histories = std::sync::Mutex<HashMap<PathBuf, VerdictCache>>;
+static HISTORIES: OnceLock<Histories> = OnceLock::new();
+
+#[derive(Default)]
+struct Network {
+    successes: HashMap<PathBuf, Instant>,
+    failed: HashSet<PathBuf>,
+    hosts: HashMap<String, Host>,
+}
+#[derive(Default)]
+struct Host {
+    active: usize,
+    failures: usize,
+    paused: Option<Instant>,
+}
+static NETWORK: OnceLock<std::sync::Mutex<Network>> = OnceLock::new();
+
+fn host_name(url: &str) -> String {
+    let addr = url.split_once("://").map_or(url, |(_, v)| v);
+    addr.rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+fn refresh(
+    repository: &Path,
+    quick: bool,
+    retry: bool,
+    stop: StopCheck,
+    fetched: &mut bool,
+) -> Result<(), String> {
+    let state = NETWORK.get_or_init(Default::default);
+    let hosts: HashSet<_> = git_stdout(repository, &["remote", "-v"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(host_name)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    loop {
+        if stop() {
+            return Err(SCAN_STOPPED.into());
+        }
+        {
+            let mut s = state.lock().map_err(|_| "Network state unavailable")?;
+            if retry && !s.failed.contains(repository) && s.successes.contains_key(repository) {
+                return Ok(());
+            }
+            if quick
+                && !retry
+                && s.successes
+                    .get(repository)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            {
+                return Ok(());
+            }
+            if !retry
+                && quick
+                && hosts.iter().any(|key| {
+                    s.hosts
+                        .get(key)
+                        .and_then(|h| h.paused)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+                })
+            {
+                s.failed.insert(repository.into());
+                return Err("Host temporarily unavailable. Retry failed fetches.".into());
+            }
+            if hosts
+                .iter()
+                .all(|key| s.hosts.get(key).is_none_or(|h| h.active < 3))
+            {
+                for key in &hosts {
+                    s.hosts.entry(key.clone()).or_default().active += 1
+                }
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    *fetched = true;
+    let result = fetch_repository(repository, stop);
+    let mut s = state.lock().map_err(|_| "Network state unavailable")?;
+    for key in hosts {
+        let h = s.hosts.entry(key).or_default();
+        h.active = h.active.saturating_sub(1);
+        if result.is_ok() {
+            h.failures = 0;
+            h.paused = None
+        } else if result.as_ref().is_err_and(|e| {
+            [
+                "timed out",
+                "Could not resolve",
+                "Connection refused",
+                "Network is unreachable",
+            ]
+            .iter()
+            .any(|m| e.contains(m))
+        }) {
+            h.failures += 1;
+            if h.failures >= 2 {
+                h.paused = Some(Instant::now())
+            }
+        }
+    }
+    if result.is_ok() {
+        s.failed.remove(repository);
+        s.successes.insert(repository.into(), Instant::now());
+    } else {
+        s.successes.remove(repository);
+        s.failed.insert(repository.into());
+    }
+    result
+}
+fn no_linked_worktrees(repository: &Path) -> bool {
+    let dir = repository.join(".git");
+    fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        && dir.join("HEAD").is_file()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
+        && dir.join("config").is_file()
+        && dir.join("commondir").try_exists().is_ok_and(|v| !v)
+        && fs::symlink_metadata(dir.join("worktrees"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn scan_git(
+    scan_path: &Path,
+    stop: StopCheck,
+    quick: bool,
+    retry: bool,
+    progress: Option<&tauri::ipc::Channel<GitProgress>>,
 ) -> Result<WorktreeScanResult, String> {
     if !scan_path.exists() {
         return Err("Path does not exist".to_string());
@@ -1834,59 +2039,98 @@ fn scan_for_merged_worktrees_until(
         return Err("Path is not a directory".to_string());
     }
 
-    let repositories = unique_repositories(discover_git_repositories_until(scan_path, stop));
-    if stop() {
-        return Err(SCAN_STOPPED.to_string());
-    }
+    let started = Instant::now();
+    let repositories = unique_repositories(discover_with_scope(scan_path, stop, quick));
     let repository_count = repositories.len();
-
-    // Remote-tracking refs decide what counts as merged, so they are refreshed before anything
-    // is compared. A repository that cannot be fetched is still scanned against what is local.
-    //
-    // Fetching is network-bound, so it is capped rather than spread across the whole rayon pool:
-    // a folder with a hundred repositories would otherwise open a hundred connections at once,
-    // each holding a twenty-second timeout, and saturate the link competing with itself.
-    let fetch_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(FETCH_CONCURRENCY)
-        .build();
-    let fetch = || {
-        repositories
-            .par_iter()
-            .filter(|(_, resolvable)| *resolvable && !stop())
-            .filter_map(|(repository, _)| {
-                fetch_repository(repository, stop).err().map(|error| {
-                    format!(
-                        "{}: could not fetch, results may be stale ({error})",
-                        repository.display()
-                    )
-                })
-            })
-            .collect::<Vec<String>>()
-    };
-    let mut warnings: Vec<String> = match &fetch_pool {
-        Ok(pool) => pool.install(fetch),
-        // A pool that cannot be built is no reason to skip the fetch; the default pool is
-        // simply wider than intended.
-        Err(_) => fetch(),
-    };
-
-    // Repositories are independent of each other, so they are compared in parallel. The results
-    // are collected in discovery order and folded sequentially below, which keeps the report —
-    // and which duplicate wins — exactly as deterministic as the sequential loop was.
-    let scans: Vec<(PathBuf, Result<RepositoryScan, String>)> = repositories
-        .into_par_iter()
-        .map(|(repository, _resolvable)| {
+    let discovery = started.elapsed();
+    let counters = std::sync::Mutex::new(GitProgress {
+        checked: 0,
+        total: repository_count,
+        fetches: 0,
+        hits: 0,
+    });
+    let histories = HISTORIES.get_or_init(Default::default);
+    let mut warnings = Vec::new();
+    let inspect = |(repository, resolvable): (PathBuf, bool)| {
+        let mut warning = None;
+        let mut fetched = false;
+        let mut hits = 0;
+        let result = (|| {
             if stop() {
-                return (repository, Err(SCAN_STOPPED.to_string()));
+                return Err(SCAN_STOPPED.to_owned());
             }
-            let scan = collect_with_bases(&repository, None);
-            (repository, scan)
-        })
-        .collect();
+            // Worktree membership is local. Check it before any network call.
+            if resolvable && no_linked_worktrees(&repository) {
+                return Ok(RepositoryScan::default());
+            }
+            let records = list_records(&repository)?;
+            if records.len() <= 1 {
+                return Ok(RepositoryScan::default());
+            }
+            if resolvable {
+                if let Err(reason) = refresh(&repository, quick, retry, stop, &mut fetched) {
+                    warning = Some(format!(
+                        "{}: could not fetch, results may be stale ({reason})",
+                        repository.display()
+                    ));
+                }
+            }
+            if stop() {
+                return Err(SCAN_STOPPED.to_owned());
+            }
+            let mut cache = histories
+                .lock()
+                .ok()
+                .and_then(|mut h| h.remove(&repository))
+                .filter(|_| {
+                    quick
+                        && warning.is_none()
+                        && git_common_dir(&repository).is_some_and(|d| !d.join("shallow").exists())
+                })
+                .unwrap_or_default();
+            cache.begin_pass();
+            let scan = compare_records(&repository, Some(&mut cache), records);
+            cache.end_pass();
+            hits = cache.hits();
+            if scan.is_ok()
+                && warning.is_none()
+                && !stop()
+                && git_common_dir(&repository).is_some_and(|d| !d.join("shallow").exists())
+            {
+                if let Ok(mut h) = histories.lock() {
+                    if h.len() >= 512 {
+                        h.clear()
+                    }
+                    h.insert(repository.clone(), cache);
+                }
+            }
+            scan
+        })();
+        if let Ok(mut count) = counters.lock() {
+            count.checked += 1;
+            count.fetches += usize::from(fetched);
+            count.hits += hits;
+            if let Some(channel) = progress {
+                if count.checked == 1 || count.checked % 8 == 0 || count.checked == repository_count
+                {
+                    let _ = channel.send(count.clone());
+                }
+            }
+        }
+        (repository, result, warning)
+    };
+    // A worker can start comparing as soon as its own fetch finishes.
+    let scans: Vec<_> = match rayon::ThreadPoolBuilder::new()
+        .num_threads(FETCH_CONCURRENCY)
+        .build()
+    {
+        Ok(pool) => pool.install(|| repositories.into_par_iter().map(inspect).collect()),
+        Err(_) => repositories.into_iter().map(inspect).collect(),
+    };
     if stop() {
         return Err(SCAN_STOPPED.to_string());
     }
-
+    let compared = started.elapsed();
     let mut diagnostics = Vec::new();
     let mut evaluated_repositories = 0;
     let mut repository_errors = Vec::new();
@@ -1894,7 +2138,8 @@ fn scan_for_merged_worktrees_until(
     let mut seen = HashSet::new();
     let mut worktrees = Vec::new();
 
-    for (repository, scan) in scans {
+    for (repository, scan, warning) in scans {
+        warnings.extend(warning);
         let scan = match scan {
             Ok(scan) => scan,
             Err(error) => {
@@ -1931,7 +2176,7 @@ fn scan_for_merged_worktrees_until(
     // Sizes are filled in place, so the order below is still decided only by the sort.
     worktrees.par_iter_mut().for_each(|worktree| {
         if !stop() {
-            worktree.size = calculate_dir_size(Path::new(&worktree.path));
+            worktree.size = scan_until(Path::new(&worktree.path), stop).size.logical;
         }
     });
     if stop() {
@@ -1958,6 +2203,11 @@ fn scan_for_merged_worktrees_until(
     warnings.extend(repository_errors);
     warnings.extend(comparison_warnings);
 
+    if progress.is_some() {
+        if let Ok(c) = counters.lock() {
+            diagnostics.push(format!("{} repositories · {} fetches · {} cached comparisons · discovery {:.2}s · Git {:.2}s · sizes {:.2}s",c.total,c.fetches,c.hits,discovery.as_secs_f64(),(compared-discovery).as_secs_f64(),(started.elapsed()-compared).as_secs_f64()));
+        }
+    }
     Ok(WorktreeScanResult {
         worktrees,
         total_size,
@@ -2022,11 +2272,22 @@ pub(crate) fn count_removable_worktrees(root: &Path, cache: &mut VerdictCache) -
 /// and every other command queued behind it waits — so the blocking work goes to the blocking
 /// pool, and the command only awaits it.
 #[tauri::command]
-pub async fn scan_for_merged_worktrees(path: String) -> Result<WorktreeScanResult, String> {
+pub async fn scan_for_merged_worktrees(
+    path: String,
+    quick: Option<bool>,
+    retry: Option<bool>,
+    progress: tauri::ipc::Channel<GitProgress>,
+) -> Result<WorktreeScanResult, String> {
     // Taken before the work starts, so only a stop sent while this scan runs can end it.
     let token = ScanToken::current();
     tauri::async_runtime::spawn_blocking(move || {
-        scan_for_merged_worktrees_until(Path::new(&path), &move || token.is_cancelled())
+        scan_git(
+            Path::new(&path),
+            &move || token.is_cancelled(),
+            quick.unwrap_or(false),
+            retry.unwrap_or(false),
+            Some(&progress),
+        )
     })
     .await
     .map_err(|error| format!("The worktree scan stopped unexpectedly: {error}"))?
@@ -2036,18 +2297,30 @@ pub async fn scan_for_merged_worktrees(path: String) -> Result<WorktreeScanResul
 /// reported as failed: some may have been removed, but none of them can be confirmed, and a
 /// removal that cannot be confirmed is never claimed.
 #[tauri::command]
-pub async fn delete_merged_worktrees(removals: Vec<WorktreeRemoval>) -> Vec<WorktreeDeleteResult> {
+pub async fn delete_merged_worktrees(
+    removals: Vec<WorktreeRemoval>,
+    progress: Progress,
+) -> Vec<WorktreeDeleteResult> {
     let paths: Vec<String> = removals
         .iter()
         .map(|removal| removal.worktree_path.clone())
         .collect();
-    match tauri::async_runtime::spawn_blocking(move || delete_merged_worktrees_in(removals)).await {
+    match tauri::async_runtime::spawn_blocking(move || {
+        remove_worktrees_with_progress(removals, &progress)
+    })
+    .await
+    {
         Ok(results) => results,
         Err(error) => paths
             .into_iter()
             .map(|path| failed_removal(path, format!("Removal stopped unexpectedly: {error}")))
             .collect(),
     }
+}
+
+#[cfg(test)]
+fn delete_merged_worktrees_in(removals: Vec<WorktreeRemoval>) -> Vec<WorktreeDeleteResult> {
+    remove_worktrees_with_progress(removals, &crate::removal_progress::silent())
 }
 
 /// Removals are grouped by repository so each repository is inspected once instead of once per
@@ -2058,7 +2331,10 @@ pub async fn delete_merged_worktrees(removals: Vec<WorktreeRemoval>) -> Vec<Work
 /// stale registration in the repository whether or not anybody had selected it. `git worktree
 /// remove` already deletes the record of what it removes, and each selected stale entry is
 /// cleared on its own.
-fn delete_merged_worktrees_in(removals: Vec<WorktreeRemoval>) -> Vec<WorktreeDeleteResult> {
+fn remove_worktrees_with_progress(
+    removals: Vec<WorktreeRemoval>,
+    progress: &Progress,
+) -> Vec<WorktreeDeleteResult> {
     let mut results: Vec<Option<WorktreeDeleteResult>> =
         (0..removals.len()).map(|_| None).collect();
     let mut order: Vec<String> = Vec::new();
@@ -2078,10 +2354,16 @@ fn delete_merged_worktrees_in(removals: Vec<WorktreeRemoval>) -> Vec<WorktreeDel
         let repository = PathBuf::from(&repository_path);
         let indices = groups.remove(&repository_path).unwrap_or_default();
 
+        // Name the first target while checking its repository. Other targets
+        // are queued until their individual removals start.
+        if let Some(&index) = indices.first() {
+            Stage::Checking.report(progress, &removals[index].worktree_path);
+        }
         let candidates = match collect_merged_worktrees(&repository, None) {
             Ok(candidates) => candidates,
             Err(error) => {
                 for index in indices {
+                    Stage::Failed.report(progress, &removals[index].worktree_path);
                     results[index] = Some(failed_removal(
                         removals[index].worktree_path.clone(),
                         error.clone(),
@@ -2100,8 +2382,10 @@ fn delete_merged_worktrees_in(removals: Vec<WorktreeRemoval>) -> Vec<WorktreeDel
             let result = if find_candidate(&candidates, worktree)
                 .is_some_and(|candidate| candidate.state == STATE_STALE)
             {
+                Stage::Pruning.report(progress, &removal.worktree_path);
                 remove_stale_registration(&repository, worktree)
             } else {
+                Stage::Removing.report(progress, &removal.worktree_path);
                 remove_prepared_worktree(
                     &repository,
                     worktree,
@@ -2110,6 +2394,7 @@ fn delete_merged_worktrees_in(removals: Vec<WorktreeRemoval>) -> Vec<WorktreeDel
                     &candidates,
                 )
             };
+            Stage::finished(result.success).report(progress, &removal.worktree_path);
             results[index] = Some(result);
         }
     }
@@ -2440,6 +2725,18 @@ mod tests {
             .as_deref()
             .is_some_and(|error| error.contains("uncommitted changes")));
         assert!(canonical_worktree.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn discovery_skips_only_coredevice_devicefs() {
+        let parent = Path::new("/Users/test/Library/Developer/CoreDevice");
+        assert!(super::is_skipped_directory(parent, "DeviceFS"));
+        assert!(!super::is_skipped_directory(parent, "Other"));
+        assert!(!super::is_skipped_directory(
+            Path::new("/Users/test/Projects"),
+            "DeviceFS"
+        ));
     }
 
     #[test]

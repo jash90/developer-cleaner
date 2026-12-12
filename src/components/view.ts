@@ -16,6 +16,7 @@ export interface CacheFilter {
 export type View =
   | { page: 'overview' }
   | { page: 'node' }
+  | { page: 'tools' }
   | { page: 'build'; filter: BuildFilter | null }
   | { page: 'worktrees' }
   | { page: 'caches'; filter: CacheFilter | null };

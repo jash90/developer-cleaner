@@ -1,5 +1,6 @@
+import { invokeRemoval } from './invokeRemoval';
+import type { RemovalProgress } from '../utils/removalProgress';
 import { useCallback, useMemo, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import type { ArtifactKind, BuildArtifact, DeleteResult } from '../types';
 import {
   describeFailures,
@@ -69,7 +70,10 @@ export function useBuildArtifacts() {
 
   const deselectAll = useCallback(() => setSelectedPaths(new Set()), []);
 
-  const deleteSelected = useCallback(async (paths: string[]): Promise<BuildArtifactDeletion> => {
+  const deleteSelected = useCallback(async (
+    paths: string[],
+    tracker: RemovalProgress,
+  ): Promise<BuildArtifactDeletion> => {
     if (paths.length === 0 || isDeleting) return { results: [], deletedArtifacts: [] };
 
     setIsDeleting(true);
@@ -78,7 +82,9 @@ export function useBuildArtifacts() {
     try {
       const requested = new Set(paths);
       const deletionTargets = targets.filter((target) => requested.has(target.path));
-      const results = await invoke<DeleteResult[]>('delete_build_artifacts', { paths });
+      const results = await invokeRemoval<DeleteResult>(
+        'delete_build_artifacts', { paths }, 'build', tracker,
+      );
       const deleted = new Set(
         results.filter((result) => result.success).map((result) => result.path),
       );

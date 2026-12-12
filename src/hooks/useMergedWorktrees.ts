@@ -1,5 +1,7 @@
+import { invokeRemoval } from './invokeRemoval';
+import type { RemovalProgress } from '../utils/removalProgress';
 import { useCallback, useMemo, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import type {
   MergedWorktree,
   WorktreeDeleteResult,
@@ -25,19 +27,22 @@ export function useMergedWorktrees() {
   const [totalSize, setTotalSize] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [wasStopped, setWasStopped] = useState(false);
-  // Distinct from `error`, which also carries per-repository warnings from a scan that worked.
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [scanFailed, setScanFailed] = useState(false);
   const [diagnostics, setDiagnostics] = useState<string[]>([]);
   // Rows a removal refused because they stopped being safe to remove since the scan; the same
   // click would fail again, so they stay visible with the reason but cannot be selected.
   const [blockedReasons, setBlockedReasons] = useState<Map<string, string>>(new Map());
 
-  const scan = useCallback(async (path: string) => {
+  type GitProgress = { checked: number; total: number; fetches: number; hits: number };
+  const [gitProgress, setGitProgress] = useState<GitProgress | null>(null);
+  const scan = useCallback(async (path: string, quick: boolean, retry = false) => {
     if (isScanning || isDeleting) return;
 
     setIsScanning(true);
     setError(null);
     setScanFailed(false);
+    setWarnings([]);
     setWasStopped(false);
     setWorktrees([]);
     setSelectedPaths(new Set());
@@ -46,16 +51,17 @@ export function useMergedWorktrees() {
     setBlockedReasons(new Map());
     setScanPath(path);
 
+    let closed = false;
+    setGitProgress(null);
+    const progress = new Channel<GitProgress>((update) => { if (!closed) setGitProgress(update); });
     try {
       const result = await invoke<WorktreeScanResult>('scan_for_merged_worktrees', {
-        path,
+        path, quick, progress, retry,
       });
       setWorktrees(result.worktrees);
       setTotalSize(result.total_size);
       setDiagnostics(result.diagnostics ?? []);
-      if (result.warnings.length > 0) {
-        setError(`${result.warnings.length} repository warning(s). ${result.warnings[0]}`);
-      }
+      setWarnings(result.warnings);
     } catch (err) {
       if (isScanStopped(err)) {
         setWasStopped(true);
@@ -64,6 +70,7 @@ export function useMergedWorktrees() {
         setScanFailed(true);
       }
     } finally {
+      closed = true;
       setIsScanning(false);
     }
   }, [isDeleting, isScanning]);
@@ -116,6 +123,7 @@ export function useMergedWorktrees() {
   const deleteSelected = useCallback(async (
     selectedWorktrees: MergedWorktree[],
     deletedFolders: CleanupCandidate[],
+    tracker: RemovalProgress,
   ): Promise<WorktreeDeleteResult[]> => {
     if (isDeleting || isScanning) return [];
 
@@ -147,7 +155,9 @@ export function useMergedWorktrees() {
       }));
 
     try {
-      const results = await invoke<WorktreeDeleteResult[]>('delete_merged_worktrees', { removals });
+      const results = await invokeRemoval<WorktreeDeleteResult>(
+        'delete_merged_worktrees', { removals }, 'worktrees', tracker,
+      );
       // Includes rows something else removed after the scan: they are gone either way, and
       // keeping them would make every later click fail on them again.
       const removedPaths = new Set(
@@ -191,6 +201,9 @@ export function useMergedWorktrees() {
     error,
     scanFailed,
     diagnostics,
+    gitProgress,
+    warnings,
+    clearWarnings: () => setWarnings([]),
     blockedReasons,
     scan,
     toggleSelection,

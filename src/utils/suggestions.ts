@@ -63,13 +63,14 @@ export type ReviewFilter =
   | { category: 'caches'; cacheKinds: CacheKind[]; label: string };
 
 export type SuggestionAction =
+  | { type: 'tool'; id: string }
   | { type: 'select'; category: 'worktrees' | 'caches'; paths: string[] }
   | { type: 'review'; filter: ReviewFilter };
 
 export interface Suggestion {
   id: 'abandoned-stores' | 'cache-build-folders' | 'clean-worktrees' | 'old-rust-targets'
-    | 'package-manager-caches';
-  category: 'build' | 'caches' | 'worktrees';
+    | 'package-manager-caches' | `tool-${string}`;
+  category: 'build' | 'caches' | 'worktrees' | 'tools';
   title: string;
   why: string;
   /** Reclaimable bytes, the figure the rows show. */
