@@ -47,7 +47,8 @@ export function canRestartForUpdate(status: UpdateStatus, busy: boolean): boolea
  * for reports its error.
  */
 export function statusAfterFailedCheck(previous: UpdateStatus, error: unknown, manual: boolean): UpdateStatus {
-  if (!manual) return previous.kind === 'checking' ? { kind: 'idle' } : previous;
+  // A download cut off in the background must not leave Settings frozen at a percentage.
+  if (!manual) return previous.kind === 'checking' || previous.kind === 'downloading' ? { kind: 'idle' } : previous;
   const detail = error instanceof Error ? error.message : String(error);
   return { kind: 'error', message: `Could not check for updates: ${detail}` };
 }

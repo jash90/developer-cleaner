@@ -13,6 +13,8 @@ test("the restart waits for a running scan or removal", () => {
 test("a background check that fails stays quiet; a manual one explains", () => {
   const checking = { kind: "checking" };
   assert.deepEqual(statusAfterFailedCheck(checking, new Error("404"), false), { kind: "idle" });
+  const downloading = { kind: "downloading", version: "1.12.0", downloaded: 10, total: 100 };
+  assert.deepEqual(statusAfterFailedCheck(downloading, new Error("offline"), false), { kind: "idle" });
   const ready = { kind: "ready", version: "1.11.0" };
   assert.equal(statusAfterFailedCheck(ready, new Error("offline"), false), ready);
   assert.deepEqual(statusAfterFailedCheck(checking, new Error("offline"), true), {

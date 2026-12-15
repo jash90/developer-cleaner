@@ -66,6 +66,8 @@ export function useUpdater() {
       await update.install();
       await relaunch();
     } catch (error) {
+      // Forget the failed update, so "Check for updates" can start over.
+      pending.current = null;
       // .deb and .rpm installs cannot replace themselves; the release page still works.
       const detail = error instanceof Error ? error.message : String(error);
       setStatus({
