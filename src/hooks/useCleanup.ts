@@ -28,7 +28,7 @@ import { computeSuggestions, guardSelection, type Suggestion } from '../utils/su
 import { createStopGate } from '../utils/scanStop';
 import { listState } from '../utils/scanState';
 import { readLastScanDuration, saveLastScanDuration } from './scanTiming';
-import type { TrayStats, WorktreeDeleteResult } from '../types';
+import type { TrayStats, UvOverride, WorktreeDeleteResult } from '../types';
 
 /**
  * Ask the menu bar to recount. The count doubles as a check on the window's own list, and a
@@ -340,7 +340,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
     scanFailed: mergedWorktrees.scanFailed || mergedWorktrees.wasStopped,
   });
 
-  const deleteSelected = useCallback(async (clearUvPath: string | null) => {
+  const deleteSelected = useCallback(async (uvOverride: UvOverride | null) => {
     if (summary.totalCount === 0 || deletionInProgress.current || !canDelete) return;
 
     const nodeModulePaths = nodeModules.folders
@@ -409,7 +409,7 @@ export function useCleanup(caches: ReturnType<typeof useDevCaches>) {
               worktrees: countOutcome(requested.worktrees, worktreeResults),
             };
           },
-          async () => countOutcome(requested.caches, await cleanCaches(tracker, clearUvPath)),
+          async () => countOutcome(requested.caches, await cleanCaches(tracker, uvOverride)),
           requested,
         );
         messages.push(...formatCleanupReport(report, formatSize));

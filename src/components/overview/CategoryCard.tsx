@@ -86,6 +86,14 @@ export function CategoryCard({
   const preview = state.kind === 'scanning' && rows.length > 0;
   const shown = ready || preview ? rows.slice(0, rowsShown) : [];
   const max = shown.reduce((largest, row) => Math.max(largest, row.size), 0);
+  // The whole category, not only the rows that fit: the label says how many that is.
+  const selectable = rows.filter((row) => !row.disabled);
+  const selectedSelectable = selectable.filter((row) => row.selected).length;
+  const allSelected = selectable.length > 0 && selectedSelectable === selectable.length;
+  const selectAll = () => {
+    const target = !allSelected;
+    selectable.filter((row) => row.selected !== target).forEach((row) => onToggle(row.key));
+  };
 
   return (
     <section
@@ -115,6 +123,20 @@ export function CategoryCard({
           )}
         </div>
       </div>
+
+      {ready && selectable.length > 0 && (
+        <label className="mx-4 mb-0.5 h-[26px] flex items-center gap-2 border-b border-slate-100 text-[12px] text-slate-600 cursor-pointer select-none">
+          <Checkbox
+            label={allSelected ? `Deselect all ${label}` : `Select all ${label}`}
+            checked={allSelected}
+            indeterminate={selectedSelectable > 0}
+            disabled={selectionDisabled}
+            onChange={selectAll}
+          />
+          <span className="font-medium">{allSelected ? 'Deselect all' : 'Select all'}</span>
+          <span className="tabular-nums text-slate-400">{selectable.length}</span>
+        </label>
+      )}
 
       <div ref={listRef} className="flex-1 min-h-0 overflow-hidden px-4">
         {state.kind === 'scanning' && !preview && (

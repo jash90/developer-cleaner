@@ -41,6 +41,9 @@ impl Call {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Many tools here are scripts (`#!/usr/bin/env node`, `ruby`, `python3`) that fail
+            // under the launchd PATH a Finder-opened app inherits.
+            .env("PATH", crate::tool_path::child_path())
             .env("HOMEBREW_NO_AUTO_UPDATE", "1")
             .env("HF_HUB_OFFLINE", "1")
             .env("GOTOOLCHAIN", "local")
@@ -105,6 +108,35 @@ fn bin(home: &Path, name: &str) -> Option<PathBuf> {
     .map(|p| home.join(p).join(name))
     .find(|p| p.is_file())
 }
+/// `pod cache list` is not read-only: when the cache was written by another CocoaPods version
+/// (or has no VERSION file), CocoaPods deletes the whole cache before listing it. Seen on
+/// 2026-12-15, when an automatic preview wiped 1.9 GB. The preview runs on its own, so it
+/// must never do that: report the mismatch instead of running `pod`.
+fn cocoapods_reset_risk(call: &Call, home: &Path) -> Option<String> {
+    if call.0.file_name()? != "pod" {
+        return None;
+    }
+    let pods = home.join("Library/Caches/CocoaPods/Pods");
+    if !pods.is_dir() {
+        return None;
+    }
+    let cached = fs::read_to_string(pods.join("VERSION")).ok();
+    let current = Call::new(&call.0, &["--version"]).run(home).ok()?;
+    let current = current.trim();
+    if cached.as_deref().map(str::trim) == Some(current) {
+        return None;
+    }
+    Some(format!(
+        "Preview skipped: this cache was written by CocoaPods {}, and pod {current} deletes such \
+         a cache the first time it reads it. Listing it would remove it, so removing it loses \
+         nothing more.",
+        cached
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("of unknown version"),
+    ))
+}
+
 fn real(p: &Path) -> bool {
     p.is_dir() && p.canonicalize().is_ok_and(|v| v == p)
 }
@@ -688,6 +720,11 @@ pub async fn tool_action(
             .ok_or("Target changed. Refresh first.")?;
         let call =
             if preview { item.check } else { item.apply }.ok_or("This action is unavailable")?;
+        if preview {
+            if let Some(note) = cocoapods_reset_risk(&call, &h) {
+                return Ok(note);
+            }
+        }
         let space = || {
             crate::disk_space::disk_space_for(&h, &crate::tray::read_volumes())
                 .ok()
@@ -792,5 +829,28 @@ mod tests {
         fs::remove_dir_all(&h).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].apply.is_none() && rows[0].note.contains("build.gradle"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cocoapods_preview_is_skipped_when_it_would_reset_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = std::env::temp_dir().join(format!("pods-reset-{}", std::process::id()));
+        let pods = h.join("Library/Caches/CocoaPods/Pods");
+        fs::create_dir_all(&pods).unwrap();
+        let pod = h.join("pod");
+        fs::write(&pod, "#!/bin/sh\necho 1.17.0\n").unwrap();
+        fs::set_permissions(&pod, fs::Permissions::from_mode(0o755)).unwrap();
+        let list = Call::new(&pod, &["cache", "list"]);
+
+        fs::write(pods.join("VERSION"), "1.16.2").unwrap();
+        assert!(cocoapods_reset_risk(&list, &h).is_some_and(|n| n.contains("1.16.2")));
+        fs::remove_file(pods.join("VERSION")).unwrap();
+        assert!(cocoapods_reset_risk(&list, &h).is_some());
+        fs::write(pods.join("VERSION"), "1.17.0\n").unwrap();
+        assert!(cocoapods_reset_risk(&list, &h).is_none());
+        let other = Call::new(Path::new("/usr/bin/true"), &[]);
+        assert!(cocoapods_reset_risk(&other, &h).is_none());
+        fs::remove_dir_all(&h).unwrap();
     }
 }

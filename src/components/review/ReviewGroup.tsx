@@ -1,70 +1,91 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { formatSize } from '../../utils/formatSize';
-
-interface ReviewGroupItem {
-  key: string;
-  name: string;
-  detail: string;
-  /** Uncommitted work: the one thing shown in red. */
-  danger?: boolean;
-}
 
 interface ReviewGroupProps {
   title: string;
   color: string;
-  size: number;
+  count: number;
+  /** One line under the title, readable while the section is collapsed. */
+  summary: string;
+  /** Total shown on the right; a string for sizes that are not savings ("1.9 GB on disk"). */
+  size: number | string;
   sizeIsEstimate?: boolean;
-  items: ReviewGroupItem[];
-  onUntick: (key: string) => void;
-  /** What removing this category means, shown under its heading. */
+  defaultOpen?: boolean;
+  /** What removing means, then the rows. */
   children: ReactNode;
 }
 
-/** One category in the review drawer: its total, what removal means, and every item to untick. */
+/** One category in the review panel: a single header row that opens to its items. */
 export function ReviewGroup({
   title,
   color,
+  count,
+  summary,
   size,
   sizeIsEstimate = false,
-  items,
-  onUntick,
+  defaultOpen = false,
   children,
 }: ReviewGroupProps) {
-  if (items.length === 0) return null;
+  const [open, setOpen] = useState(defaultOpen);
+  if (count === 0) return null;
   return (
-    <section aria-label={title} className="py-3 border-b border-slate-100">
-      <div className="flex items-center gap-2">
-        <span className="w-2 h-2 rounded-sm" style={{ background: color }} aria-hidden="true" />
-        <b>{title}</b>
-        <span className="text-slate-500 tabular-nums">{items.length}</span>
-        <span className="flex-1" />
-        <span className="tabular-nums">{sizeIsEstimate ? 'at least ' : ''}{formatSize(size)}</span>
-      </div>
-      <div className="ml-4 mt-1 text-[11.5px] text-slate-600">{children}</div>
-      <details className="ml-4 mt-1.5">
-        <summary className="text-[11.5px] text-blue-700 cursor-pointer select-none">
-          {items.length === 1 ? 'Show the item' : `Show all ${items.length}`}
-        </summary>
-        <ul className="mt-1 max-h-56 overflow-y-auto">
-          {items.map((item) => (
-            <li key={item.key}>
-              <label className="flex items-start gap-2 py-0.5 cursor-pointer" title={item.detail}>
-                <input
-                  type="checkbox"
-                  checked
-                  aria-label={`Keep selected: ${item.name}`}
-                  onChange={() => onUntick(item.key)}
-                  className="mt-0.5 w-3.5 h-3.5 shrink-0 accent-blue-600"
-                />
-                <span className="min-w-0">
-                  <span className={`font-medium ${item.danger ? 'text-red-700' : 'text-slate-800'}`}>{item.name}</span>
-                  <span className="block text-[11px] text-slate-400 truncate">{item.detail}</span>
-                </span>
-              </label>
-            </li>
-          ))}
-        </ul>
-      </details>
+    <section aria-label={title} className="rounded-xl border border-slate-200 overflow-hidden">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="w-full min-h-[60px] px-4 flex items-center gap-3 text-left bg-white hover:bg-slate-50"
+      >
+        <span className="w-3 h-3 rounded-full shrink-0" style={{ background: color }} aria-hidden="true" />
+        <span className="flex-1 min-w-0">
+          <span className="block text-[16px] font-semibold text-slate-900">
+            {title} <span className="font-normal text-slate-500 tabular-nums">· {count}</span>
+          </span>
+          <span className="block text-[13px] text-slate-600 truncate">{summary}</span>
+        </span>
+        <span className="text-[15px] font-semibold tabular-nums whitespace-nowrap">
+          {typeof size === 'string' ? size : <>{sizeIsEstimate ? 'at least ' : ''}{formatSize(size)}</>}
+        </span>
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"
+          className={`shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}>
+          <path d="M6 8l4 4 4-4" fill="none" stroke="#475569" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      {open && <div className="px-4 pb-3 pt-1 border-t border-slate-100 text-[13px] text-slate-700">{children}</div>}
     </section>
+  );
+}
+
+/** A selected item inside a group: the whole row unticks it. */
+export function ReviewItem({ name, detail, size, chip, onUntick }: {
+  name: string;
+  detail: string;
+  size?: number;
+  /** Uncommitted work: the one thing shown in red. */
+  chip?: 'uncommitted' | null;
+  onUntick: () => void;
+}) {
+  return (
+    <li>
+      <label className="min-h-[48px] flex items-center gap-3 px-1 rounded-lg hover:bg-slate-50 cursor-pointer" title={detail}>
+        <input
+          type="checkbox"
+          checked
+          aria-label={`Keep selected: ${name}`}
+          onChange={onUntick}
+          className="w-5 h-5 shrink-0 accent-blue-600 cursor-pointer"
+        />
+        <span className="flex-1 min-w-0">
+          <span className="block text-[14px] font-medium text-slate-900 truncate">{name}</span>
+          <span className="block text-[12px] text-slate-500 truncate">{detail}</span>
+        </span>
+        {chip === 'uncommitted' && (
+          <span className="shrink-0 rounded-full bg-red-100 px-2.5 py-1 text-[12px] text-red-900">Uncommitted</span>
+        )}
+        {size !== undefined && (
+          <span className="w-[72px] shrink-0 text-right text-[13px] tabular-nums">{formatSize(size)}</span>
+        )}
+      </label>
+    </li>
   );
 }

@@ -1,11 +1,13 @@
 import type { ToolTarget } from '../../hooks/useToolInventory';
 import { ToolReview } from './ToolReview';
+import { useToolChecks } from '../../hooks/useToolChecks';
+import { toolApproval } from '../../utils/toolChecks';
 import { useEffect, useRef, useState } from 'react';
-import type { BuildArtifact, CacheTarget, MergedWorktree, NodeModulesFolder } from '../../types';
+import type { BuildArtifact, CacheTarget, MergedWorktree, NodeModulesFolder, UvOverride } from '../../types';
 import { BUILD_KINDS, CATEGORIES, cacheMethodLabel, shortenHome } from '../../utils/categories';
 import { categoryTotals } from '../../utils/cleanupSummary';
 import { formatSize } from '../../utils/formatSize';
-import { ReviewGroup } from './ReviewGroup';
+import { ReviewGroup, ReviewItem } from './ReviewGroup';
 
 export interface ReviewSelection {
   tools: ToolTarget[];
@@ -33,7 +35,7 @@ interface ReviewDrawerProps {
     worktree: (path: string) => void;
     cache: (path: string) => void;
   };
-  onConfirm: (clearUvPath: string | null) => void;
+  onConfirm: (uvOverride: UvOverride | null) => void;
   onClose: () => void;
 }
 
@@ -55,10 +57,23 @@ function ReviewDrawerBody({
   onConfirm,
   onClose,
 }: ReviewDrawerProps) {
-  const [approved, setApproved] = useState<Set<string>>(new Set());
-  const pending = selection.tools.filter(item => !approved.has(item.id)).length;
-  const [clearUv, setClearUv] = useState(false);
+  // Previews run on their own; only tools without one need the shared scope tick.
+  const { checks, retry, checkingId } = useToolChecks(selection.tools, project);
+  // Each answer is tied to the exact set it was given for: unticking or adding an item asks again.
+  const scopeKey = selection.tools.filter((tool) => !tool.preview).map((tool) => tool.id).sort().join('\n');
+  const [scopeAnswer, setScopeAnswer] = useState<string | null>(null);
+  const scopeAcknowledged = scopeAnswer === scopeKey;
+  const toolState = toolApproval(selection.tools, checks, scopeAcknowledged);
+  const unpreviewed = selection.tools.filter((tool) => !tool.preview);
+  const failedChecks = selection.tools.filter((tool) => checks.get(tool.id)?.status === 'failed');
+  const pending = toolState.pending;
+  // The scan's default for uv is a full `uv cache clean`; review can narrow it to a prune or,
+  // when long-running uvx processes hold the lock, widen it to `--force`.
+  const [uvPruneOnly, setUvPruneOnly] = useState(false);
+  const [uvForce, setUvForce] = useState(false);
   const uv = selection.caches.find((target) => target.id === 'uv-cache');
+  const uvBusy = uv?.busy_by ?? [];
+  const uvArgs = uvPruneOnly ? ['cache', 'prune'] : uvForce && uvBusy.length > 0 ? ['cache', 'clean', '--force'] : ['cache', 'clean'];
   const panel = useRef<HTMLElement>(null);
   // Taken while rendering, before "Keep Everything" takes focus, so closing can give it back.
   const [opener] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
@@ -119,6 +134,23 @@ function ReviewDrawerBody({
   // is unticked here — so a tick given for one set never carries over to another.
   const consentKey = needingConsent.map((worktree) => worktree.path).sort().join('\n');
 
+  const [discardAnswer, setDiscardAnswer] = useState<string | null>(null);
+  const discardAcknowledged = needingConsent.length === 0 || discardAnswer === consentKey;
+  const askDiscard = needingConsent.length > 0 && !discardAcknowledged;
+  const askScope = unpreviewed.length > 0 && !scopeAcknowledged;
+  const decisions = [Boolean(conflict), askDiscard, askScope, failedChecks.length > 0].filter(Boolean).length;
+  const previewed = selection.tools.length - toolState.unchecked;
+  const allowed = canDelete && totalCount > 0 && pending === 0 && !conflict && discardAcknowledged;
+  const projectBytes = totalCount > selection.tools.length;
+  const toolBytes = selection.tools.reduce((sum, tool) => sum + (tool.bytes ?? 0), 0);
+  const footerNote = toolState.checking > 0
+    ? 'Checking the tools. Nothing runs before you press Remove.'
+    : decisions > 0
+      ? `Answer the ${decisions === 1 ? 'question' : `${decisions} questions`} at the top to continue.`
+      : needingConsent.length > 0
+        ? `Uncommitted changes in ${needingConsent.length} ${needingConsent.length === 1 ? 'worktree' : 'worktrees'} will be lost.`
+        : 'Everything selected can be rebuilt or downloaded again.';
+
   return (
     <div className="fixed inset-0 z-40">
       <button type="button" aria-label="Close review" className="absolute inset-0 bg-black/20" onClick={onClose} />
@@ -127,15 +159,26 @@ function ReviewDrawerBody({
         role="dialog"
         aria-modal="true"
         aria-labelledby="review-title"
-        className="absolute right-0 top-0 bottom-0 w-[460px] max-w-full bg-white shadow-2xl border-l border-slate-200 flex flex-col"
+        className="absolute right-0 top-0 bottom-0 w-[640px] max-w-full bg-white shadow-2xl border-l border-slate-200 flex flex-col"
       >
-        <div className="px-5 pt-5 pb-3 border-b border-slate-200">
-          <h2 id="review-title" className="text-[16px] font-semibold tabular-nums">
-            Review {totalCount} {totalCount === 1 ? 'item' : 'items'}{totalCount > selection.tools.length && <> · {sizeIsEstimate ? 'at least ' : ''}{formatSize(totalSize)}</>}
+        <div className="px-6 pt-6 pb-4 border-b border-slate-200">
+          <h2 id="review-title" className="text-[22px] leading-7 font-semibold tabular-nums">
+            Review {totalCount} {totalCount === 1 ? 'item' : 'items'}{projectBytes && <> · {sizeIsEstimate ? 'at least ' : ''}{formatSize(totalSize)}</>}
           </h2>
-          <p className="text-[12px] text-slate-500">
-            Everything you picked on any screen, in one place. Untick to keep something.
+          <p className="mt-1 text-[14px] text-slate-600">
+            Untick anything you want to keep. Tool checks run on their own.
           </p>
+          {previewed > 0 && (
+            <div className="mt-3 flex items-center gap-3 text-[13px] text-slate-700" role="status">
+              <span className="flex-1 h-2 rounded-full bg-slate-200 overflow-hidden">
+                <span className="block h-2 bg-green-600 transition-all"
+                  style={{ width: `${Math.round(((previewed - toolState.checking) / previewed) * 100)}%` }} />
+              </span>
+              <span className="tabular-nums">
+                {toolState.checking > 0 ? `Checking tools ${previewed - toolState.checking}/${previewed}` : 'Tool checks done'}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* A tab stop of its own, so the list scrolls from the keyboard and the focus trap knows it. */}
@@ -143,198 +186,221 @@ function ReviewDrawerBody({
           tabIndex={0}
           role="region"
           aria-label="Selected items"
-          className="flex-1 min-h-0 overflow-y-auto px-5 text-[12.5px] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40"
+          className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-4 text-[13px] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40"
         >
           {totalCount === 0 && <p className="py-6 text-slate-500">Nothing is selected.</p>}
-          {selection.tools.length > 0 && <>
-            <h3 className="font-semibold mt-4">Developer tools · {selection.tools.length}</h3>
-            <p className="text-slate-500">Tool sizes are excluded from estimated savings. Moving files to Trash frees space after you empty it.</p>
-            {selection.tools.map(item => (
-              <ToolReview key={item.id} item={item} project={project}
-                confirmed={approved.has(item.id)} onUntick={() => onToggle.tool(item.id)}
-                onConfirm={checked => setApproved(previous => {
-                  const next = new Set(previous);
-                  if (checked) next.add(item.id);
-                  else next.delete(item.id);
-                  return next;
-                })} />
-            ))}
-          </>}
-          <ReviewGroup
-            title="node_modules"
-            color={CATEGORIES.node.color}
-            size={parts.nodeModules}
-            items={selection.nodeModules.map((folder) => ({
-              key: folder.path,
-              name: folder.parent_project,
-              detail: shortenHome(folder.path),
-            }))}
-            onUntick={onToggle.node}
-          >
-            <p>Deleted permanently; the next install restores them.</p>
-          </ReviewGroup>
-          <ReviewGroup
-            title="Build folders"
-            color={CATEGORIES.build.color}
-            size={parts.buildArtifacts}
-            items={selection.buildArtifacts.map((artifact) => ({
-              key: artifact.path,
-              name: artifact.parent_project,
-              detail: shortenHome(artifact.path),
-            }))}
-            onUntick={onToggle.build}
-          >
-            <ul className="space-y-1">
-              {kindLines.map((info) => (
-                <li key={info.kind}>
-                  <b className="text-slate-800">{info.label}</b> · {info.count} — {info.cost}
-                </li>
-              ))}
-            </ul>
-          </ReviewGroup>
+
+          {decisions > 0 && (
+            <section aria-label="Questions before removing" className="space-y-3">
+              <h3 className="text-[16px] font-semibold">
+                {decisions === 1 ? '1 question before removing' : `${decisions} questions before removing`}
+              </h3>
+              {conflict && (
+                <div role="alert" className="rounded-xl border border-orange-200 bg-orange-50 p-4 text-[14px] leading-5 text-orange-950">
+                  {conflict}
+                </div>
+              )}
+              {askDiscard && (
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 space-y-3">
+                  <p className="text-[14px] leading-5 text-red-900">
+                    <b>{needingConsent.length === 1 ? '1 worktree has' : `${needingConsent.length} worktrees have`} uncommitted changes</b> that are in no commit:{' '}
+                    {needingConsent.map((worktree) => `${worktree.branch} · ${worktree.repository_name}`).join(', ')}.
+                  </p>
+                  <div className="flex gap-3">
+                    <button type="button" onClick={() => needingConsent.forEach((worktree) => onToggle.worktree(worktree.path))}
+                      className="flex-1 min-h-[48px] rounded-xl bg-slate-900 text-white text-[15px] font-semibold hover:bg-slate-800">
+                      Keep {needingConsent.length === 1 ? 'it' : `these ${needingConsent.length}`}
+                    </button>
+                    <button type="button" onClick={() => setDiscardAnswer(consentKey)}
+                      className="flex-1 min-h-[48px] rounded-xl border border-red-700 bg-white text-red-700 text-[15px] font-semibold hover:bg-red-50">
+                      Discard their changes
+                    </button>
+                  </div>
+                </div>
+              )}
+              {askScope && (
+                <div className="rounded-xl border border-violet-200 bg-violet-50 p-4 space-y-3">
+                  <p className="text-[14px] leading-5 text-violet-950">
+                    <b>{unpreviewed.length === 1 ? '1 tool action has' : `${unpreviewed.length} tool actions have`} no preview</b>
+                    {' '}({unpreviewed.slice(0, 3).map((tool) => tool.label).join(', ')}{unpreviewed.length > 3 ? '…' : ''}).
+                    {' '}CI or projects outside the scanned folders may still use them.
+                  </p>
+                  <div className="flex gap-3">
+                    <button type="button" onClick={() => unpreviewed.forEach((tool) => onToggle.tool(tool.id))}
+                      className="flex-1 min-h-[48px] rounded-xl bg-slate-900 text-white text-[15px] font-semibold hover:bg-slate-800">
+                      Keep {unpreviewed.length === 1 ? 'it' : 'them'}
+                    </button>
+                    <button type="button" onClick={() => setScopeAnswer(scopeKey)}
+                      className="flex-1 min-h-[48px] rounded-xl border border-violet-700 bg-white text-violet-800 text-[15px] font-semibold hover:bg-violet-100">
+                      Run {unpreviewed.length === 1 ? 'it' : 'them'} too
+                    </button>
+                  </div>
+                </div>
+              )}
+              {failedChecks.length > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+                  <p className="text-[14px] leading-5 text-amber-950">
+                    <b>{failedChecks.length === 1 ? '1 tool check failed' : `${failedChecks.length} tool checks failed`}</b>
+                    {' '}({failedChecks.map((tool) => tool.label).join(', ')}). Open Developer tools below for the message.
+                  </p>
+                  <div className="flex gap-3">
+                    <button type="button" onClick={() => failedChecks.forEach((tool) => onToggle.tool(tool.id))}
+                      className="flex-1 min-h-[48px] rounded-xl bg-slate-900 text-white text-[15px] font-semibold hover:bg-slate-800">
+                      Keep {failedChecks.length === 1 ? 'it' : 'them'}
+                    </button>
+                    <button type="button" onClick={() => failedChecks.forEach((tool) => retry(tool.id))}
+                      className="flex-1 min-h-[48px] rounded-xl border border-amber-700 bg-white text-amber-900 text-[15px] font-semibold hover:bg-amber-100">
+                      Check again
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
           <ReviewGroup
             title="Developer caches"
             color={CATEGORIES.caches.color}
+            count={selection.caches.length}
+            summary="Downloaded again when needed"
             size={parts.caches}
             sizeIsEstimate={sizeIsEstimate}
-            items={selection.caches.map((target) => ({
-              key: target.path,
-              name: target.label,
-              detail: shortenHome(target.path),
-            }))}
-            onUntick={onToggle.cache}
           >
-            <ul className="space-y-1">
+            <ul>
               {selection.caches.map((target) => (
-                <li key={target.path}>
-                  <b className="text-slate-800">{target.label}</b> — <span className="font-mono text-[11px]">{target === uv && clearUv ? 'uv cache clean' : cacheMethodLabel(target)}</span>
-                  {target !== uv && target.note && <span className="block text-amber-800">{target.note}</span>}
-                </li>
+                <ReviewItem key={target.path} name={target.label}
+                  detail={`${target === uv ? `uv ${uvArgs.join(' ')}` : cacheMethodLabel(target)}${target !== uv && target.note ? ` · ${target.note}` : ''}`}
+                  size={target.allocated_size} onUntick={() => onToggle.cache(target.path)} />
               ))}
             </ul>
             {uv && (
-              <label className="my-2 flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-amber-950">
-                <input type="checkbox" className="mt-0.5" checked={clearUv}
-                  onChange={(event) => setClearUv(event.target.checked)} />
-                <span>
-                  <b>Clear the entire uv cache ({formatSize(uv.allocated_size)})</b>
-                  <span className="block">
-                    {clearUv
-                      ? 'All cached packages will be removed. Future installs may need to download or rebuild them.'
-                      : 'By default, uv only prunes unused entries. This may free no space.'}
-                  </span>
-                </span>
-              </label>
+              <div className="mt-2 space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-950">
+                <p>
+                  {uvPruneOnly
+                    ? 'uv: only unused entries are removed. Most of a working cache is still referenced, so this usually frees little.'
+                    : 'uv: all cached packages are removed. Project virtual environments and installed uv tools keep working; future installs download again.'}
+                </p>
+                <label className="min-h-[40px] flex items-center gap-3 cursor-pointer">
+                  <input type="checkbox" className="w-5 h-5 accent-blue-600" checked={uvPruneOnly}
+                    onChange={(event) => setUvPruneOnly(event.target.checked)} />
+                  <span>Only prune unused entries</span>
+                </label>
+                {uvBusy.length > 0 && (
+                  <div className="space-y-1">
+                    <p>
+                      {uvBusy.length === 1 ? 'This uv process uses' : `These ${uvBusy.length} uv processes use`} the cache. Tools started with uvx from the cache, such as <span className="font-mono">uvx --from git+…</span> MCP servers, may fail until you restart them. If one holds the cache lock, uv refuses to clean:
+                    </p>
+                    <ul className="max-h-24 overflow-y-auto font-mono text-[11.5px]">
+                      {uvBusy.map((process) => <li key={process} className="truncate" title={process}>{process}</li>)}
+                    </ul>
+                    {!uvPruneOnly && (
+                      <label className="min-h-[40px] flex items-center gap-3 cursor-pointer">
+                        <input type="checkbox" className="w-5 h-5 accent-blue-600" checked={uvForce}
+                          onChange={(event) => setUvForce(event.target.checked)} />
+                        <span><b>Clean even while uv is running</b> (<span className="font-mono">--force</span>)</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
-            <p className="mt-1">
-              Re-downloaded on demand. A prune keeps whatever is still referenced; logs are emptied in place.
-            </p>
           </ReviewGroup>
+
+          <ReviewGroup
+            title="Build folders"
+            color={CATEGORIES.build.color}
+            count={selection.buildArtifacts.length}
+            summary={kindLines.map((info) => `${info.label} ${info.count}`).join(' · ')}
+            size={parts.buildArtifacts}
+          >
+            <ul className="space-y-1 py-1">
+              {kindLines.map((info) => (
+                <li key={info.kind}><b className="text-slate-900">{info.label}</b> · {info.count} — {info.cost}</li>
+              ))}
+            </ul>
+            <ul className="max-h-72 overflow-y-auto">
+              {selection.buildArtifacts.map((artifact) => (
+                <ReviewItem key={artifact.path} name={artifact.parent_project} detail={shortenHome(artifact.path)}
+                  size={artifact.reclaimable_size} onUntick={() => onToggle.build(artifact.path)} />
+              ))}
+            </ul>
+          </ReviewGroup>
+
+          <ReviewGroup
+            title="node_modules"
+            color={CATEGORIES.node.color}
+            count={selection.nodeModules.length}
+            summary="Deleted permanently; the next install restores them"
+            size={parts.nodeModules}
+          >
+            <ul className="max-h-72 overflow-y-auto">
+              {selection.nodeModules.map((folder) => (
+                <ReviewItem key={folder.path} name={folder.parent_project} detail={shortenHome(folder.path)}
+                  size={folder.reclaimable_size} onUntick={() => onToggle.node(folder.path)} />
+              ))}
+            </ul>
+          </ReviewGroup>
+
           <ReviewGroup
             title="Merged worktrees"
             color={CATEGORIES.worktrees.color}
+            count={selection.worktrees.length}
+            summary={needingConsent.length > 0
+              ? `${needingConsent.length} with uncommitted changes · Git branches stay`
+              : 'Files go, including ignored files; Git branches stay'}
             size={parts.worktrees}
-            items={selection.worktrees.map((worktree) => ({
-              key: worktree.path,
-              name: `${worktree.branch} · ${worktree.repository_name}`,
-              detail: shortenHome(worktree.path),
-              danger: worktree.is_dirty,
-            }))}
-            onUntick={onToggle.worktree}
           >
-            <p>
-              Files are removed, including ignored files and untracked OS/watcher junk; Git branches are kept.
-              {staleCount > 0 && ` ${staleCount} already gone from disk: only the leftover Git registration is pruned.`}
-            </p>
+            {staleCount > 0 && <p className="py-1">{staleCount} already gone from disk: only the leftover Git registration is pruned.</p>}
+            <ul className="max-h-72 overflow-y-auto">
+              {selection.worktrees.map((worktree) => (
+                <ReviewItem key={worktree.path} name={`${worktree.branch} · ${worktree.repository_name}`}
+                  detail={shortenHome(worktree.path)} size={worktree.size}
+                  chip={worktree.is_dirty ? 'uncommitted' : null} onUntick={() => onToggle.worktree(worktree.path)} />
+              ))}
+            </ul>
+          </ReviewGroup>
+
+          <ReviewGroup
+            title="Developer tools"
+            color={CATEGORIES.tools.color}
+            count={selection.tools.length}
+            summary={toolState.checking > 0
+              ? `Checking ${previewed - toolState.checking} of ${previewed} automatically`
+              : 'Checks ran automatically · run through each tool'}
+            size={`${formatSize(toolBytes)} on disk`}
+            defaultOpen
+          >
+            <p className="py-1 text-slate-600">Not counted in the total. Moving files to Trash frees space after you empty it.</p>
+            {selection.tools.map(item => (
+              <ToolReview key={item.id} item={item} check={checks.get(item.id)} checking={checkingId === item.id}
+                onRetry={() => retry(item.id)} onUntick={() => onToggle.tool(item.id)} />
+            ))}
           </ReviewGroup>
         </div>
 
-        {(conflict || pending > 0) && (
-          <p role="status" className="px-5 pt-3 text-xs text-amber-800">
-            {conflict || `Confirm each tool action above · ${pending} remaining`}
-          </p>
-        )}
-        <ReviewActions
-          key={consentKey}
-          needingConsent={needingConsent}
-          canConfirm={canDelete && totalCount > 0 && pending === 0 && !conflict}
-          onConfirm={() => onConfirm(clearUv && uv ? uv.path : null)}
-          onClose={onClose}
-        />
+        <div className="px-6 pt-3 pb-5 border-t border-slate-200 space-y-3">
+          <p role="status" className="text-[13px] text-slate-600">{footerNote}</p>
+          <div className="flex gap-3">
+            <button
+              type="button"
+              // The safe choice is the default: Return keeps everything.
+              autoFocus
+              onClick={onClose}
+              className="flex-1 min-h-[48px] rounded-xl border border-slate-300 text-[15px] font-semibold hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus:ring-2 focus:ring-blue-500/40"
+            >
+              Keep everything
+            </button>
+            <button
+              type="button"
+              onClick={() => onConfirm(uv ? { path: uv.path, args: uvArgs } : null)}
+              disabled={!allowed}
+              className="flex-[1.4] min-h-[48px] rounded-xl bg-red-700 text-white text-[15px] font-semibold hover:bg-red-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed"
+            >
+              {needingConsent.length > 0 ? 'Remove and discard changes' : projectBytes ? `Remove ${formatSize(totalSize)}` : 'Remove'}
+            </button>
+          </div>
+        </div>
       </aside>
     </div>
-  );
-}
-
-function ReviewActions({
-  needingConsent,
-  canConfirm,
-  onConfirm,
-  onClose,
-}: {
-  needingConsent: MergedWorktree[];
-  canConfirm: boolean;
-  onConfirm: () => void;
-  onClose: () => void;
-}) {
-  const [acknowledged, setAcknowledged] = useState(false);
-  const needsConsent = needingConsent.length > 0;
-  const allowed = canConfirm && (!needsConsent || acknowledged);
-  const count = needingConsent.length;
-
-  return (
-    <>
-      {/* Pinned above the buttons: losing work takes a deliberate second act, always in view. */}
-      {needsConsent && (
-        <div role="alert" className="mx-5 my-3 rounded-lg border border-red-200 bg-red-50 p-3 text-[12.5px]">
-          <p className="font-semibold text-red-800">
-            {count === 1 ? '1 worktree has' : `${count} worktrees have`} uncommitted changes. They are not in any commit:
-          </p>
-          <ul className="mt-1.5 space-y-1 max-h-28 overflow-y-auto">
-            {needingConsent.map((worktree) => (
-              <li key={worktree.path}>
-                <b className="text-red-900">{worktree.branch} · {worktree.repository_name}</b>
-                <span className="block text-red-700 text-[11.5px] truncate" title={worktree.path}>
-                  {shortenHome(worktree.path)}
-                </span>
-              </li>
-            ))}
-          </ul>
-          <label className="mt-2.5 flex items-start gap-2 text-red-900 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={acknowledged}
-              onChange={(event) => setAcknowledged(event.target.checked)}
-              className="mt-0.5 w-3.5 h-3.5 accent-red-600"
-            />
-            <span>
-              {count === 1
-                ? 'I understand the uncommitted changes in this worktree will be permanently lost.'
-                : `I understand the uncommitted changes in these ${count} worktrees will be permanently lost.`}
-            </span>
-          </label>
-        </div>
-      )}
-      <div className="px-5 py-4 border-t border-slate-200 flex gap-3">
-        <button
-          type="button"
-          // The safe choice is the default: Return keeps everything.
-          autoFocus
-          onClick={onClose}
-          className="flex-1 h-9 rounded-md border border-slate-300 font-medium hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus:ring-2 focus:ring-blue-500/40"
-        >
-          Keep Everything
-        </button>
-        <button
-          type="button"
-          onClick={onConfirm}
-          disabled={!allowed}
-          title={allowed ? undefined : needsConsent && !acknowledged ? 'Tick the confirmation above first' : undefined}
-          className="flex-1 h-9 rounded-md bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          {needsConsent ? 'Remove and discard changes' : 'Remove'}
-        </button>
-      </div>
-    </>
   );
 }

@@ -115,6 +115,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Signs the updater bundles (.app.tar.gz, .AppImage, -setup.exe, .msi) and makes
+          # tauri-action attach latest.json, which installed apps poll for updates.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: 'Developer Cleaner v__VERSION__'
@@ -123,6 +127,21 @@ jobs:
 
             Desktop application for reclaiming disk space from `node_modules` folders, build
             folders, merged Git worktrees, developer caches and tool installations.
+
+            ### What's new in 1.11.0
+            - Automatic updates. New versions download in the background, and **Restart to
+              update** installs them when no scan or removal is running. Check manually under
+              **Settings → Updates**. Install 1.11.0 by hand once; later versions update themselves.
+            - A redesigned review panel with larger controls. Categories collapse to one line, and
+              questions such as uncommitted worktrees appear at the top as two clear choices.
+            - Tool previews run automatically when the review opens, so you no longer start each
+              one by hand. Actions without a preview share a single confirmation.
+            - **Select all** on every category card in the overview.
+            - The uv cache is cleaned fully by default (`uv cache clean`). Pruning frees little on
+              a working cache. The app now finds `uv`, `pnpm` and other tools when opened from
+              Finder, and lists the uv processes that are using the cache.
+            - The CocoaPods preview no longer runs when it would reset a cache written by another
+              CocoaPods version.
 
             ### What's new in 1.10.0
             - Switch between Classic and Console under **Settings → Theme**. Console includes

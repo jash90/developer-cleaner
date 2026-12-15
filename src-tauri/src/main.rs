@@ -12,6 +12,7 @@ mod scan_cancel;
 mod scan_index;
 mod settings;
 mod tool_cleanup;
+mod tool_path;
 mod tray;
 
 use build_artifacts::delete_build_artifacts;
@@ -25,13 +26,32 @@ use settings::{
     SettingsStore,
 };
 use tauri::{Manager, RunEvent, WindowEvent};
+// Cargo cannot make a dependency debug-only, so release builds keep the crate but never
+// register the plugin; its generic code is not instantiated and does not reach the binary.
+#[cfg(not(debug_assertions))]
+use tauri_plugin_mcp_bridge as _;
 use tray::{refresh_tray_now, tick_diagnostics};
 
 fn main() {
-    let app = tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default();
+
+    // Debug builds only: a WebSocket bridge the Tauri MCP server connects to, so an agent can
+    // take screenshots, read the DOM, click, run JS and watch IPC in the running app. Bound to
+    // localhost; release builds never register it.
+    #[cfg(debug_assertions)]
+    {
+        builder = builder.plugin(tauri_plugin_mcp_bridge::init_with_config(
+            tauri_plugin_mcp_bridge::Config::localhost_only(),
+        ));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let handle = app.handle();
 

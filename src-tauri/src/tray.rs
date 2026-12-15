@@ -355,8 +355,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let menu = build_menu(app, &TrayStats::default())?;
 
     let built = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        .icon_as_template(true)
+        .icon_templated(icon)
         // With a menu attached the left click opens it, which is the macOS status-item norm —
         // so "Open" is a menu entry rather than a click handler that would never fire.
         .show_menu_on_left_click(true)
