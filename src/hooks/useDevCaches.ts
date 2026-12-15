@@ -2,7 +2,7 @@ import { invokeRemoval } from './invokeRemoval';
 import type { RemovalProgress } from '../utils/removalProgress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { CacheCleanResult, CacheScanResult, CacheTarget } from '../types';
+import type { CacheCleanResult, CacheScanResult, CacheTarget, CleanupMethod, UvOverride } from '../types';
 import {
   applyCacheCleanResults,
   cacheFailures,
@@ -84,10 +84,15 @@ export function useDevCaches() {
   }, [keyOf, targets]);
 
   /** The cache step of the unified cleanup; returns what the backend reported per target. */
-  const cleanSelected = useCallback(async (tracker: RemovalProgress, clearUvPath: string | null): Promise<CacheCleanResult[]> => {
+  const cleanSelected = useCallback(async (tracker: RemovalProgress, uvOverride: UvOverride | null): Promise<CacheCleanResult[]> => {
     if (isCleaning || isScanning || selectedIds.size === 0) return [];
 
     const selected = targets.filter((target) => selectedIds.has(keyOf(target)));
+    const cleanupFor = (target: CacheTarget): CleanupMethod => (
+      target.id === 'uv-cache' && uvOverride && target.path === uvOverride.path
+        ? { type: 'external_command', program: 'uv', args: uvOverride.args, display: `uv ${uvOverride.args.join(' ')}` }
+        : target.cleanup
+    );
 
     setIsCleaning(true);
     setError(null);
@@ -97,9 +102,7 @@ export function useDevCaches() {
         targets: selected.map((target) => ({
           id: target.id,
           path: target.path,
-          cleanup: target.id === 'uv-cache' && target.path === clearUvPath
-            ? { type: 'external_command', program: 'uv', args: ['cache', 'clean'], display: 'uv cache clean' }
-            : target.cleanup,
+          cleanup: cleanupFor(target),
         })),
       }, 'caches', tracker);
 
@@ -108,9 +111,13 @@ export function useDevCaches() {
       // Only entries that vanished or were emptied leave the list; a pruned directory is still
       // there, so its row stays, marked as pruned (its size is from before the prune).
       const { remaining, prunedPaths: pruned } = applyCacheCleanResults(targets, results);
-      const cleared = results.find((result) => (
-        result.success && result.id === 'uv-cache' && result.path === clearUvPath
-      ));
+      // `uv cache clean` empties the directory, so its row goes like a deleted folder's.
+      const cleared = results.find((result) => {
+        const target = selected.find((candidate) => candidate.path === result.path);
+        const cleanup = target && cleanupFor(target);
+        return result.success && result.id === 'uv-cache'
+          && cleanup?.type === 'external_command' && cleanup.args[1] === 'clean';
+      });
       setTargets(remaining.filter((target) => target.path !== cleared?.path));
       setPrunedPaths((current) => {
         const next = new Set([...current, ...pruned]);

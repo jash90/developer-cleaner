@@ -9,6 +9,9 @@ import { CachesPage } from './components/drilldown/CachesPage';
 import { NodeModulesPage } from './components/drilldown/NodeModulesPage';
 import { WorktreesPage } from './components/drilldown/WorktreesPage';
 import { Banners } from './components/layout/Banners';
+import { UpdateBanner } from './components/layout/UpdateBanner';
+import { useUpdater } from './hooks/useUpdater';
+import type { UvOverride } from './types';
 import { SelectionBar } from './components/layout/SelectionBar';
 import { Toolbar } from './components/layout/Toolbar';
 import { Overview } from './components/overview/Overview';
@@ -63,10 +66,11 @@ function App() {
   const cachesOnDiskVolume = disk !== null && homeDisk !== null && disk.mount_point === homeDisk.mount_point;
   const projectSelectionDisabled = isDeleting || isScanning;
 
+  const updater = useUpdater();
   const closeReview = useCallback(() => setReviewOpen(false), []);
-  const confirmRemoval = (clearUvPath: string | null) => {
+  const confirmRemoval = (uvOverride: UvOverride | null) => {
     setReviewOpen(false);
-    void cleanup.deleteSelected(clearUvPath);
+    void cleanup.deleteSelected(uvOverride);
   };
 
   const timing = cleanup.folderScanTiming;
@@ -190,6 +194,11 @@ function App() {
         <button className="text-left px-6 py-1 bg-amber-50 text-amber-900 underline"
           onClick={() => void mergedWorktrees.scan(scanPath, cleanup.quick, true)}>Retry failed Git fetches</button>
       )}
+      <UpdateBanner
+        status={updater.status}
+        busy={isScanning || isDeleting}
+        onRestart={() => void updater.installAndRestart()}
+      />
       <Banners
         repositoryWarnings={mergedWorktrees.warnings}
         onDismissWarnings={mergedWorktrees.clearWarnings}
@@ -258,6 +267,8 @@ function App() {
         onAddFolder={() => void settings.addFolder()}
         onRemoveFolder={(folder) => void settings.removeFolder(folder)}
         onClose={() => setShowSettings(false)}
+        updater={updater}
+        updateBlocked={isScanning || isDeleting}
       />
     </div>
   );

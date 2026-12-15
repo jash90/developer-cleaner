@@ -3,6 +3,9 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Settings, TickDiagnostics } from '../types';
 import { version } from '../../package.json';
 import { shortenHome } from '../utils/categories';
+import { open } from '@tauri-apps/plugin-shell';
+import type { Updater } from '../hooks/useUpdater';
+import { canRestartForUpdate, describeUpdateStatus, RELEASES_URL } from '../utils/updateStatus';
 
 interface SettingsPanelProps {
   consoleMode: boolean;
@@ -16,6 +19,60 @@ interface SettingsPanelProps {
   onAddFolder: () => void;
   onRemoveFolder: (folder: string) => void;
   onClose: () => void;
+  updater: Updater;
+  /** A scan or removal is running, so restarting into the update has to wait. */
+  updateBlocked: boolean;
+}
+
+function Updates({ updater, blocked }: { updater: Updater; blocked: boolean }) {
+  const { status } = updater;
+  const line = describeUpdateStatus(status);
+  const working = status.kind === 'checking' || status.kind === 'downloading' || status.kind === 'installing';
+  return (
+    <section className="mt-6">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <h4 className="font-medium text-gray-900">Updates</h4>
+          <p className="text-xs text-gray-500 mt-0.5">
+            New versions download in the background. Installing waits for your restart.
+          </p>
+        </div>
+        {status.kind === 'ready' ? (
+          <button
+            type="button"
+            onClick={() => void updater.installAndRestart()}
+            disabled={!canRestartForUpdate(status, blocked)}
+            title={blocked ? 'Available when the current scan or removal finishes' : undefined}
+            className="px-3 py-1.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            Restart to update
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={updater.checkNow}
+            disabled={working}
+            className="px-3 py-1.5 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            Check for updates
+          </button>
+        )}
+      </div>
+      {line && (
+        <p aria-live="polite" className={`mt-2 text-xs ${status.kind === 'error' ? 'text-red-700' : 'text-gray-600'}`}>
+          {line}
+          {status.kind === 'error' && (
+            <>
+              {' '}
+              <button type="button" className="underline" onClick={() => void open(RELEASES_URL)}>
+                Open releases page
+              </button>
+            </>
+          )}
+        </p>
+      )}
+    </section>
+  );
 }
 
 // The menu bar refresh runs unattended every fifteen minutes, so the only way to notice it
@@ -90,6 +147,8 @@ export function SettingsPanel({
   onAddFolder,
   onRemoveFolder,
   onClose,
+  updater,
+  updateBlocked,
 }: SettingsPanelProps) {
   if (!isOpen) return null;
 
@@ -194,6 +253,8 @@ export function SettingsPanel({
             </ul>
           )}
         </section>
+
+        <Updates updater={updater} blocked={updateBlocked} />
 
         <BackgroundRefresh />
 

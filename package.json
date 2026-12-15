@@ -1,22 +1,25 @@
 {
   "name": "node-modules-cleaner",
   "private": true,
-  "version": "1.10.0",
+  "version": "1.11.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --no-warnings --experimental-strip-types --test src/utils/cleanupSummary.test.mjs src/utils/suggestions.test.mjs src/utils/scanStop.test.mjs src/utils/scanState.test.mjs src/utils/selection.test.mjs src/utils/diskSpace.test.mjs src/utils/categories.test.mjs src/utils/removalProgress.test.mjs",
+    "test": "node --no-warnings --experimental-strip-types --test src/utils/cleanupSummary.test.mjs src/utils/suggestions.test.mjs src/utils/scanStop.test.mjs src/utils/scanState.test.mjs src/utils/selection.test.mjs src/utils/diskSpace.test.mjs src/utils/categories.test.mjs src/utils/removalProgress.test.mjs src/utils/updateStatus.test.mjs src/utils/toolChecks.test.mjs",
     "build": "node node_modules/@typescript/native/bin/tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
     "tauri": "tauri",
+    "tauri:debug": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "screenshots": "node scripts/screenshots.mjs",
     "site:verify": "node scripts/verify-site.mjs"
   },
   "dependencies": {
-    "@tauri-apps/plugin-dialog": "^2.6.0",
-    "@tauri-apps/plugin-fs": "^2.4.5",
+    "@tauri-apps/plugin-dialog": "~2.9.0",
+    "@tauri-apps/plugin-fs": "~2.8.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-shell": "^2.3.4",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
@@ -24,7 +27,7 @@
     "@eslint/js": "^9.39.1",
     "@tailwindcss/vite": "^4.1.18",
     "@tauri-apps/api": "^2.9.1",
-    "@tauri-apps/cli": "^2.9.6",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^19.2.3",

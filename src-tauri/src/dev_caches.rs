@@ -75,6 +75,11 @@ pub struct CacheTarget {
     pub safety: Safety,
     pub cleanup: CleanupMethod,
     pub note: Option<String>,
+    /// uv processes with the cache lock file open at scan time, described for people. Some
+    /// may run from environments inside the cache, and uv refuses to clean while one holds
+    /// the lock. Empty for every other cache.
+    #[serde(default)]
+    pub busy_by: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -249,7 +254,10 @@ fn pnpm_stores(home: &Path, warnings: &mut Vec<String>) -> Vec<Candidate> {
 }
 
 fn active_pnpm_store() -> Option<PathBuf> {
-    let output = Command::new("pnpm").args(["store", "path"]).output().ok()?;
+    let output = crate::tool_path::command("pnpm")?
+        .args(["store", "path"])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -269,9 +277,14 @@ fn prunable_caches(home: &Path) -> Vec<Candidate> {
             label: ".cache/uv".to_string(),
             path: uv,
             safety: Safety::Safe,
-            cleanup: external("uv", &["cache", "prune"]),
+            // A prune keeps every archive still referenced by the index, which is nearly all
+            // of a working cache: measured on a 4.7 GB cache it freed 210 MB. Clearing is what
+            // people expect from "clean". Project venvs and `uv tool install` tools survive it,
+            // because uv installs them by clone or hardlink. Ephemeral environments of `uvx`
+            // and `uv run --with` live inside the cache and are rebuilt on their next start.
+            cleanup: external("uv", &["cache", "clean"]),
             note: Some(
-                "Prune removes unused entries. To clear all entries, choose the full clean option during review."
+                "Clears every cached package. Project virtual environments and installed uv tools keep working. Tools run with uvx from the cache are rebuilt on their next start, and running ones may fail until restarted. Choose prune during review to remove only unused entries."
                     .to_string(),
             ),
         });
@@ -370,7 +383,7 @@ fn versioned_runtimes(home: &Path) -> Vec<Candidate> {
 }
 
 fn active_node_version() -> Option<String> {
-    let output = Command::new("node").arg("-v").output().ok()?;
+    let output = crate::tool_path::command("node")?.arg("-v").output().ok()?;
     let version = String::from_utf8(output.stdout).ok()?.trim().to_string();
     (!version.is_empty()).then_some(version)
 }
@@ -534,7 +547,16 @@ fn measure_candidates(
             // is an upper bound on the saving, not the saving itself. Claiming the whole
             // 18 GB of an active pnpm store when the prune will free a fraction of it
             // would be the same overstatement this module exists to remove.
-            let delegated = matches!(candidate.cleanup, CleanupMethod::ExternalCommand { .. });
+            // `uv cache clean` empties the directory, so for it the measured size is the saving.
+            let clears_everything = candidate.id == "uv-cache"
+                && matches!(uv_action_of(&candidate.cleanup), Some(UvAction::Clean));
+            let delegated = matches!(candidate.cleanup, CleanupMethod::ExternalCommand { .. })
+                && !clears_everything;
+            let busy_by = if candidate.id == "uv-cache" {
+                uv_lock_holders(&candidate.path)
+            } else {
+                Vec::new()
+            };
 
             CacheTarget {
                 id: candidate.id.to_string(),
@@ -548,6 +570,7 @@ fn measure_candidates(
                 safety: candidate.safety,
                 cleanup: candidate.cleanup,
                 note: candidate.note,
+                busy_by,
             }
         })
         .collect();
@@ -600,7 +623,7 @@ pub async fn clean_dev_caches(
                         c.id == request.id
                             && c.path == Path::new(&request.path)
                             && (c.cleanup == request.cleanup
-                                || matches!(uv_action(&request), Ok(Some("clean"))))
+                                || matches!(uv_action(&request), Ok(Some(_))))
                     });
                 (request, valid)
             })
@@ -625,37 +648,143 @@ pub async fn clean_dev_caches(
     .map_err(|error| error.to_string())?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UvAction {
+    /// `uv cache prune`: unused entries only.
+    Prune,
+    /// `uv cache clean`: everything, once no other uv process holds the cache.
+    Clean,
+    /// `uv cache clean --force`: everything, even while other uv processes run. Only on
+    /// explicit request, after the review listed the processes that may need a restart.
+    ForceClean,
+}
+
+impl UvAction {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            UvAction::Prune => &["cache", "prune"],
+            UvAction::Clean => &["cache", "clean"],
+            UvAction::ForceClean => &["cache", "clean", "--force"],
+        }
+    }
+}
+
+fn uv_action_of(cleanup: &CleanupMethod) -> Option<UvAction> {
+    let CleanupMethod::ExternalCommand { program, args, .. } = cleanup else {
+        return None;
+    };
+    if program != "uv" {
+        return None;
+    }
+    [UvAction::Prune, UvAction::Clean, UvAction::ForceClean]
+        .into_iter()
+        .find(|action| action.args() == args.as_slice())
+}
+
+/// PIDs and command lines of the uv processes that have `<cache>/.lock` open.
+///
+/// Having the file open is not holding the lock: a long-lived `uvx` locks it only while it
+/// resolves, so uv may well clean while these run. They matter either way, because `uvx
+/// --from git+…` and `uv run --with` run from environments stored inside the cache.
+#[cfg(unix)]
+fn uv_lock_holders(cache: &Path) -> Vec<String> {
+    let lock = cache.join(".lock");
+    if !lock.is_file() {
+        return Vec::new();
+    }
+    let Some(mut lsof) = crate::tool_path::command("lsof") else {
+        return Vec::new();
+    };
+    let Ok(output) = lsof.arg("-t").arg("--").arg(&lock).output() else {
+        return Vec::new();
+    };
+    let own = std::process::id().to_string();
+    let mut pids: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && *pid != own)
+        .map(str::to_string)
+        .collect();
+    pids.sort();
+    pids.dedup();
+    pids.into_iter()
+        .map(|pid| {
+            let command = Command::new("/bin/ps")
+                .args(["-o", "command=", "-p", &pid])
+                .output()
+                .ok()
+                .map(|o| describe_process(String::from_utf8_lossy(&o.stdout).trim()))
+                .unwrap_or_default();
+            if command.is_empty() {
+                format!("PID {pid}")
+            } else {
+                format!("{command} (PID {pid})")
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn uv_lock_holders(_cache: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+/// `/opt/homebrew/bin/uv tool uvx --from serena serena start-mcp-server …` → a line that
+/// fits in the review panel and still says which tool it is.
+fn describe_process(command: &str) -> String {
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next() else {
+        return String::new();
+    };
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let line = std::iter::once(program)
+        .chain(words)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() > 90 {
+        format!("{}…", line.chars().take(89).collect::<String>())
+    } else {
+        line
+    }
+}
+
 // Keep the lock check in uv, which owns both the lock and the cache layout.
 // The deadline applies only to lock acquisition, never to the cleanup itself.
-fn run_uv_cache(path: &Path, action: &str) -> Result<std::process::Output, String> {
-    if !matches!(action, "prune" | "clean") {
-        return Err("Unsupported uv cache action".into());
-    }
-    let output = Command::new("uv")
-        .args(["cache", action, "--cache-dir"])
+fn run_uv_cache(path: &Path, action: UvAction) -> Result<std::process::Output, String> {
+    let mut command = crate::tool_path::command("uv").ok_or_else(|| {
+        "uv was not found in PATH, /opt/homebrew/bin, /usr/local/bin or ~/.local/bin. \
+         Install uv or open the app from a terminal, then retry."
+            .to_string()
+    })?;
+    let output = command
+        .args(action.args())
+        .arg("--cache-dir")
         .arg(path)
         .env("UV_LOCK_TIMEOUT", "2")
         .output()
         .map_err(|error| format!("could not run uv: {error}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() && stderr.contains("when waiting for lock") {
-        return Err("uv cache is in use. Close the processes using uv and retry. No cache entries were removed.".into());
+        let holders = uv_lock_holders(path);
+        let list = if holders.is_empty() {
+            String::new()
+        } else {
+            format!(" In use by:\n• {}", holders.join("\n• "))
+        };
+        return Err(format!(
+            "uv cache is in use, so nothing was removed. Quit these uv processes and retry, \
+             or rescan and choose \"Clean even while uv is running\" during review.{list}"
+        ));
     }
     Ok(output)
 }
 
-fn uv_action(request: &CacheCleanRequest) -> Result<Option<&str>, String> {
+fn uv_action(request: &CacheCleanRequest) -> Result<Option<UvAction>, String> {
     if request.id != "uv-cache" {
         return Ok(None);
     }
-    if let CleanupMethod::ExternalCommand { program, args, .. } = &request.cleanup {
-        if let [cache, action] = args.as_slice() {
-            if program == "uv" && cache == "cache" && matches!(action.as_str(), "clean" | "prune") {
-                return Ok(Some(action));
-            }
-        }
-    }
-    Err("Invalid uv cache request".into())
+    uv_action_of(&request.cleanup)
+        .map(Some)
+        .ok_or_else(|| "Invalid uv cache request".into())
 }
 
 fn clean_one(request: CacheCleanRequest, progress: &Progress) -> CacheCleanResult {
@@ -695,7 +824,11 @@ fn clean_target(request: CacheCleanRequest, progress: &Progress) -> CacheCleanRe
     match &method {
         CleanupMethod::TruncateFile => Stage::Truncating,
         CleanupMethod::RemoveDir => Stage::Removing,
-        CleanupMethod::ExternalCommand { .. } if uv == Some("clean") => Stage::Removing,
+        CleanupMethod::ExternalCommand { .. }
+            if matches!(uv, Some(UvAction::Clean | UvAction::ForceClean)) =>
+        {
+            Stage::Removing
+        }
         CleanupMethod::ExternalCommand { .. } => Stage::Pruning,
     }
     .report(progress, &request.path);
@@ -742,10 +875,13 @@ fn clean_target(request: CacheCleanRequest, progress: &Progress) -> CacheCleanRe
         CleanupMethod::ExternalCommand { program, args, .. } => {
             let output = match uv {
                 Some(action) => run_uv_cache(&path, action),
-                None => Command::new(&program)
-                    .args(&args)
-                    .output()
-                    .map_err(|error| format!("could not run `{program}`: {error}")),
+                None => match crate::tool_path::command(&program) {
+                    Some(mut command) => command
+                        .args(&args)
+                        .output()
+                        .map_err(|error| format!("could not run `{program}`: {error}")),
+                    None => Err(format!("`{program}` was not found. Install it and retry.")),
+                },
             };
             match output {
                 Ok(output) => {
@@ -807,19 +943,37 @@ mod tests {
     }
 
     #[test]
-    fn uv_requires_an_explicit_action_and_rejects_force() {
+    fn uv_accepts_only_the_three_known_actions() {
         let mut request = CacheCleanRequest {
             id: "uv-cache".into(),
             path: "/tmp/example".into(),
             cleanup: external("uv", &["cache", "prune"]),
         };
-        assert_eq!(uv_action(&request).unwrap(), Some("prune"));
+        assert_eq!(uv_action(&request).unwrap(), Some(UvAction::Prune));
         request.cleanup = external("uv", &["cache", "clean"]);
-        assert_eq!(uv_action(&request).unwrap(), Some("clean"));
+        assert_eq!(uv_action(&request).unwrap(), Some(UvAction::Clean));
         request.cleanup = external("uv", &["cache", "clean", "--force"]);
+        assert_eq!(uv_action(&request).unwrap(), Some(UvAction::ForceClean));
+        request.cleanup = external("uv", &["cache", "prune", "--force"]);
+        assert!(uv_action(&request).is_err());
+        request.cleanup = external("uv", &["cache", "clean", "--cache-dir", "/"]);
+        assert!(uv_action(&request).is_err());
+        request.cleanup = external("sh", &["cache", "clean"]);
         assert!(uv_action(&request).is_err());
         request.cleanup = CleanupMethod::RemoveDir;
         assert!(uv_action(&request).is_err());
+    }
+
+    #[test]
+    fn process_descriptions_drop_the_install_path() {
+        assert_eq!(
+            describe_process(
+                "/opt/homebrew/bin/uv tool uvx --from voice-mode voicemode-mcp-launcher"
+            ),
+            "uv tool uvx --from voice-mode voicemode-mcp-launcher"
+        );
+        assert!(describe_process(&"x ".repeat(80)).ends_with('…'));
+        assert_eq!(describe_process(""), "");
     }
 
     #[cfg(target_os = "macos")]
@@ -827,20 +981,34 @@ mod tests {
     #[ignore = "requires uv on PATH"]
     fn uv_respects_a_busy_cache_and_can_retry() {
         let root = TestDirectory(temp_root("uv-lock"));
-        assert!(run_uv_cache(&root.0, "prune").unwrap().status.success());
+        assert!(run_uv_cache(&root.0, UvAction::Prune)
+            .unwrap()
+            .status
+            .success());
         let lock = fs::File::open(root.0.join(".lock")).unwrap();
         lock.lock().unwrap();
         let marker = root.0.join("fixture");
         fs::write(&marker, "keep").unwrap();
-        for action in ["clean", "prune"] {
+        for action in [UvAction::Clean, UvAction::Prune] {
             let start = std::time::Instant::now();
             let error = run_uv_cache(&root.0, action).unwrap_err();
             assert!(error.contains("in use"));
             assert!(start.elapsed().as_secs() < 10);
             assert!(marker.exists());
         }
+        // Forcing ignores the lock; it is what the review offers when uvx servers never exit.
+        assert!(run_uv_cache(&root.0, UvAction::ForceClean)
+            .unwrap()
+            .status
+            .success());
+        assert!(!marker.exists());
         drop(lock);
-        assert!(run_uv_cache(&root.0, "clean").unwrap().status.success());
+        fs::create_dir_all(&root.0).unwrap();
+        fs::write(&marker, "keep").unwrap();
+        assert!(run_uv_cache(&root.0, UvAction::Clean)
+            .unwrap()
+            .status
+            .success());
         assert!(!marker.exists());
     }
 

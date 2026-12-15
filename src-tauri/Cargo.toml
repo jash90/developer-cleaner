@@ -1,6 +1,6 @@
 [package]
 name = "node-modules-cleaner"
-version = "1.10.0"
+version = "1.11.0"
 description = "A cross-platform desktop app that reclaims disk space from node_modules, build folders, merged Git worktrees and developer caches"
 authors = ["Bartłomiej Zimny"]
 license = "MIT"
@@ -24,6 +24,9 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # Free space per volume for the menu bar readout. Only the `disk` feature — the rest of
 # sysinfo (processes, CPU, network) would be dead weight.
 sysinfo = { version = "0.39", default-features = false, features = ["disk"] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+tauri-plugin-mcp-bridge = "0.13"
 
 # Owner lookup when a delete fails, so "Permission denied" can be explained.
 [target.'cfg(unix)'.dependencies]

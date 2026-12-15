@@ -83,6 +83,14 @@ export interface CacheTarget {
   safety: Safety;
   cleanup: CleanupMethod;
   note: string | null;
+  /** uv processes with the cache lock file open at scan time; some may run from the cache. */
+  busy_by: string[];
+}
+
+/** The uv command chosen during review, when it differs from the scan's default clean. */
+export interface UvOverride {
+  path: string;
+  args: string[];
 }
 
 export interface CacheScanResult {
